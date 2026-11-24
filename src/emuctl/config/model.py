@@ -313,6 +313,8 @@ def resolve_renderer(mode: RendererMode, backend: BackendId) -> RendererMode | N
         return mode
     if backend is BackendId.MEMU:
         return RendererMode.DIRECTX
+    if backend is BackendId.BLUESTACKS:
+        return RendererMode.DIRECTX
     if backend is BackendId.BLUESTACKS_AIR:
         return RendererMode.VULKAN
     return None

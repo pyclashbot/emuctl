@@ -90,6 +90,22 @@ _SPEC_TABLE: Final[dict[BackendId, BackendSpec | None]] = {
         ),
         validate_key=_validate_vm_name,
     ),
+    BackendId.BLUESTACKS: BackendSpec(
+        backend=BackendId.BLUESTACKS,
+        extra="bluestacks",
+        module="emuctl.backends.bluestacks.bs5",
+        adapter_attr="BlueStacks5Controller",
+        supported_platforms=frozenset({Platform.WINDOWS}),
+        dep_modules=(),
+        description=(
+            "BlueStacks 5 on Windows (HD-Player with Multi-Instance Manager; "
+            "private ADB server on 127.0.0.1:5041)."
+        ),
+        key_semantics=(
+            "BlueStacks 5 instance display name from the Multi-Instance Manager "
+            "(or bluestacks.conf display_name); referential."
+        ),
+        validate_key=_validate_vm_name,
     BackendId.BLUESTACKS_AIR: BackendSpec(
         backend=BackendId.BLUESTACKS_AIR,
         extra="bluestacks",

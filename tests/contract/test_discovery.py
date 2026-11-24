@@ -126,6 +126,7 @@ def test_discover_default_order_is_by_backend_id(windows_host: Any) -> None:
     # Default discovery walks the registry: ADB + BlueStacks Air + Google Play shipped here.
     assert [status.backend for status in report.backends] == [
         BackendId.ADB,
+        BackendId.BLUESTACKS,
         BackendId.BLUESTACKS_AIR,
         BackendId.GOOGLE_PLAY,
         BackendId.MEMU,
@@ -311,6 +312,7 @@ def test_connect_refusal_removed_backend() -> None:
         (Platform.LINUX, "google-play:anything", BackendNotAvailableError),
         (Platform.MACOS, "memu:pyclashbot-136", BackendNotAvailableError),
         (Platform.WINDOWS, "bluestacks-air:any", BackendNotAvailableError),
+        (Platform.MACOS, "bluestacks:any", BackendNotAvailableError),
         (Platform.LINUX, "adb:has space", InvalidSerialError),
         (Platform.LINUX, "emulator-5554", InvalidArgumentError),
     ],
