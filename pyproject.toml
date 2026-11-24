@@ -31,7 +31,9 @@ emuctl = "emuctl.cli:main"
 cli = ["click>=8.2"]
 google-play = []
 bluestacks = []
-all = ["click>=8.2"]
+avd = []
+memu = ["pymemuc>=0.6,<0.7"]
+all = ["click>=8.2", "pymemuc>=0.6,<0.7"]
 
 [dependency-groups]
 # `click` is the [cli] extra's framework: the offline conformance suite drives
@@ -95,7 +97,7 @@ ignore_imports = [
 name = "Backend families are independent"
 type = "independence"
 include_external_packages = false
-modules = ["emuctl.backends.adb", "emuctl.backends.bluestacks", "emuctl.backends.google_play"]
+modules = ["emuctl.backends.adb", "emuctl.backends.bluestacks", "emuctl.backends.google_play", "emuctl.backends.memu"]
 
 [tool.ruff]
 line-length = 112

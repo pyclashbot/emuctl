@@ -74,6 +74,22 @@ _SPEC_TABLE: Final[dict[BackendId, BackendSpec | None]] = {
         ),
         validate_key=validate_serial,
     ),
+    BackendId.MEMU: BackendSpec(
+        backend=BackendId.MEMU,
+        extra="memu",
+        module="emuctl.backends.memu",
+        adapter_attr="MemuController",
+        supported_platforms=frozenset({Platform.WINDOWS}),
+        dep_modules=("pymemuc",),
+        description=(
+            "MEmu emulator driven through memuc (Windows only; 'pymemuc' ships with the [memu] extra)."
+        ),
+        key_semantics=(
+            "MEmu VM name as shown by memuc (e.g. 'pyclashbot-136'); referential — "
+            "survives stop/start and reboots."
+        ),
+        validate_key=_validate_vm_name,
+    ),
     BackendId.BLUESTACKS_AIR: BackendSpec(
         backend=BackendId.BLUESTACKS_AIR,
         extra="bluestacks",
