@@ -28,6 +28,7 @@ Before 1.0, a minor release may contain breaking changes; those are called out b
   `urllib.parse`. The MEmu serial window is bounded to 100 instances
   (21503..22493) so ephemeral loopback ports are never mistaken for MEmu.
 
+- BlueStacks 5 backend adapter (`bluestacks:<instance>`): Windows lifecycle, configuration, and discovery through the BlueStacks conf store.
 - MEmu backend adapter (`memu:<vm-name>`): memuc lifecycle, creation, configuration, and discovery on Windows.
 
 ### Fixed
