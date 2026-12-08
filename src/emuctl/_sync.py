@@ -21,7 +21,7 @@ from emuctl.errors import (
     InvalidArgumentError,
     SyncCallInsideEventLoopError,
 )
-from emuctl.fast import FastAdbSession, FastCapability, Frame
+from emuctl.fast import FastAdbSession, FastCapability, Frame, TouchDevice
 from emuctl.log import sanitize
 from emuctl.port import AsyncEmulatorController, DisplayState
 from emuctl.timing import (
@@ -410,6 +410,22 @@ class FastAdbSessionSync:
     def screen_size(self) -> tuple[int, int] | None:
         return self._session.screen_size
 
+    @property
+    def adb_prefix(self) -> tuple[str, ...]:
+        return self._session.adb_prefix
+
+    @property
+    def touch_device(self) -> TouchDevice | None:
+        return self._session.touch_device
+
+    @property
+    def sdk(self) -> int | None:
+        return self._session.sdk
+
+    @property
+    def shell_pid(self) -> int | None:
+        return self._session.shell_pid
+
     def open(self, *, timeout: TimeoutParam = DEFAULT) -> None:
         _check_timeout(timeout, QUERY_TIMEOUT, "open")
         return self._call("open", timeout=timeout)
@@ -446,7 +462,8 @@ class FastAdbSessionSync:
                 self._portal = None
                 self._portal_cm = None
         if cm is None or portal is None:
-            anyio.run(self._session.close)
+            if self._session.shell_pid is not None:
+                anyio.run(self._session.close)
             return
         portal.start_task_soon(self._drain_close)
         with contextlib.suppress(RuntimeError, CancelledError):

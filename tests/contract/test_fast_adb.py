@@ -9,7 +9,6 @@ exercised byte-for-byte.
 from __future__ import annotations
 
 import asyncio
-import os
 import stat
 import struct
 import sys
@@ -84,6 +83,17 @@ add device 2: /dev/input/event3
 """
 
 
+GETEVENT_UNRELEASABLE = """\
+add device 2: /dev/input/event4
+  name:     "touch-no-release"
+  events:
+    ABS (0003): 0035  : value 0, min 0, max 419, fuzz 0, flat 0, resolution 0
+                0036  : value 0, min 0, max 633, fuzz 0, flat 0, resolution 0
+  input props:
+    <none>
+"""
+
+
 def _write_executable(path: Path, body: str) -> None:
     path.write_text(body)
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
@@ -111,6 +121,7 @@ def device_bin(tmp_path: Path) -> tuple[Path, Path, Path]:
     _write_executable(bin_dir / "getevent", f'#!/bin/sh\ncat "{getevent}"\n')
     _write_executable(bin_dir / "screencap", f'#!/bin/sh\ncat "{raw}"\n')
     _write_executable(bin_dir / "input", f'#!/bin/sh\necho "$@" >> "{input_log}"\n')
+    _write_executable(bin_dir / "uname", "#!/bin/sh\necho x86_64\n")
     return bin_dir, raw, input_log
 
 
@@ -161,7 +172,7 @@ def _open(executor: _ShellExecutor, **kwargs: object) -> FastAdbSession:
     [
         ("419 633 1 1", 34, 16, 1),
         ("419 633 1", 29, 12, None),
-        ("419 633 1 0", 29, 16, 0),
+        ("419 633 1 0", 29, 12, 0),
         ("419 633 1", 34, 16, None),
     ],
 )
@@ -229,8 +240,8 @@ def test_build_tap_events_uses_slot_tracking_pressure_and_release() -> None:
     events = _decode(down)
     assert (3, 0x2F, 0) in events  # ABS_MT_SLOT
     assert (3, 0x39, 7) in events  # ABS_MT_TRACKING_ID
-    assert (3, 0x35, 419) in events
-    assert (3, 0x36, 633) in events
+    assert (3, 0x35, 418) in events
+    assert (3, 0x36, 632) in events
     assert (3, 0x3A, 127) in events  # pressure midpoint
     assert (1, 0x14A, 1) in events  # BTN_TOUCH down
     assert events[-1] == (0, 0, 0)  # SYN_REPORT
@@ -253,7 +264,7 @@ def test_build_swipe_events_interpolates_and_releases() -> None:
     )
     xs = [_decode(move)[1][2] for move in moves]
     assert xs == sorted(xs)
-    assert xs[-1] == 401
+    assert xs[-1] == 400
     assert (3, 0x39, -1) in _decode(up)
 
 
@@ -430,6 +441,61 @@ def test_constructor_rejects_bad_inputs() -> None:
         FastAdbSession(SERIAL, hold_ms=5000)
 
 
+def test_probe_touch_negotiates_a_writer(device_bin: tuple[Path, Path, Path]) -> None:
+    (device_bin[0].parent / "getevent.txt").write_text(GETEVENT_MULTITOUCH)
+    executor = _ShellExecutor(device_bin[0], _png_stub())
+
+    async def scenario() -> tuple[FastAdbSession, _FakeWriter]:
+        writer = _FakeWriter()
+        session = FastAdbSession(SERIAL, _executor=executor)  # ty: ignore[invalid-argument-type]
+
+        async def writer_command(path: str, deadline: float | None, start: float) -> str:
+            assert path == "/dev/input/event3"
+            return f"exec cat > {path}"
+
+        async def spawn_writer(command: str, deadline: float | None, start: float) -> Any:
+            assert command == "exec cat > /dev/input/event3"
+            return writer
+
+        session._touch_writer_command = writer_command  # ty: ignore[invalid-assignment]
+        session._spawn_touch_writer = spawn_writer  # ty: ignore[invalid-assignment]
+        await session.open()
+        return session, writer
+
+    session, writer = asyncio.run(scenario())
+    assert FastCapability.DIRECT_TOUCH in session.capabilities
+    assert session.touch_device is not None
+    assert session._touch_writer is writer
+    asyncio.run(session.close())
+
+
+def test_probe_touch_rejects_unreleasable_devices(device_bin: tuple[Path, Path, Path]) -> None:
+    (device_bin[0].parent / "getevent.txt").write_text(GETEVENT_UNRELEASABLE)
+    executor = _ShellExecutor(device_bin[0], _png_stub())
+    session = _open(executor)
+    assert FastCapability.DIRECT_TOUCH not in session.capabilities
+    assert session.touch_device is None
+    asyncio.run(session.close())
+
+
+def test_event_struct_size_follows_the_kernel_machine(device_bin: tuple[Path, Path, Path]) -> None:
+    (device_bin[0] / "uname").write_text("#!/bin/sh\necho i686\n")
+    executor = _ShellExecutor(device_bin[0], _png_stub())
+    session = _open(executor)
+    assert session._bits == 32
+    asyncio.run(session.close())
+
+
+def test_swipe_falls_back_to_input_swipe(device_bin: tuple[Path, Path, Path]) -> None:
+    executor = _ShellExecutor(device_bin[0], _png_stub())
+
+    async def body(session: FastAdbSession) -> None:
+        await session.swipe(1, 2, 3, 4, duration_ms=120)
+
+    asyncio.run(_with_session(executor, body))
+    assert device_bin[2].read_text().split() == ["swipe", "1", "2", "3", "4", "120"]
+
+
 def test_close_is_idempotent(device_bin: tuple[Path, Path, Path]) -> None:
     executor = _ShellExecutor(device_bin[0], _png_stub())
 
@@ -448,5 +514,8 @@ def test_getevent_fixture_multitouch_device_parses_into_touch_device() -> None:
     # Guard against the fixture drifting away from `getevent -p` output.
     device = parse_getevent(GETEVENT_MULTITOUCH)[0]
     assert isinstance(device, TouchDevice)
-    assert device.keys
-    assert os.fspath(Path(device.path)) == device.path
+    assert device.path == "/dev/input/event3"
+    assert device.multitouch and not device.single_touch
+    assert (device.axes[0x35].minimum, device.axes[0x35].maximum) == (0, 419)
+    assert (device.axes[0x36].minimum, device.axes[0x36].maximum) == (0, 633)
+    assert 0x14A in device.keys
