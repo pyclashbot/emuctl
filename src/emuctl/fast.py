@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import enum
 import logging
+import os
 import re
 import struct
 import time
@@ -75,6 +76,8 @@ _NONCE: Final[str] = "emuctl"
 _MAX_DIMENSION: Final[int] = 16384
 _MAX_FRAME_BYTES: Final[int] = 256 * 1024 * 1024
 _DEFAULT_HOLD_MS: Final[int] = 30
+_RAW_PROBE_TIMEOUT_S: Final[float] = 5.0
+_RAW_HEADER_TIMEOUT_S: Final[float] = 3.0
 _TOUCH_DEVICE_RE: Final[re.Pattern[str]] = re.compile(r"/dev/input/event\d+")
 _WM_SIZE_RE: Final[re.Pattern[str]] = re.compile(
     r"^\s*(?P<label>Physical|Override) size:\s*(?P<w>\d+)x(?P<h>\d+)\s*$",
@@ -468,6 +471,8 @@ class FastAdbSession:
     `close()` is idempotent and permanently closes the session; if the transport
     dies mid-run the next operation repairs the shell once (reconnect) or raises
     `DeviceStateError(serial, "disconnected")`.
+
+    Not internally synchronized: issue one operation at a time per session.
     """
 
     def __init__(
@@ -519,6 +524,7 @@ class FastAdbSession:
         self._bits: int = 64
         self._tracking_id = 0
         self._seq = 0
+        self._nonce = f"{_NONCE}{os.urandom(4).hex()}"
         self._opened = False
         self._closed = False
 
@@ -600,6 +606,12 @@ class FastAdbSession:
             )
         return left
 
+    def _remaining_capped(
+        self, deadline: float | None, start: float, operation: str, cap: float
+    ) -> float | None:
+        left = self._remaining(deadline, start, operation)
+        return cap if left is None else min(left, cap)
+
     async def _spawn_shell(self, *, no_pty: bool, timeout: float | None) -> InteractiveProcess:
         argv = [*self._prefix(), "-s", self.serial, "shell"]
         if no_pty:
@@ -647,7 +659,7 @@ class FastAdbSession:
         if shell is None or not shell.alive:
             raise EOFError("fast shell is not running")
         self._seq += 1
-        token = f"__EMUCTL_{_NONCE}_{self._seq}__".encode()
+        token = f"__EMUCTL_{self._nonce}_{self._seq}__".encode()
         line = command.encode() + b"; printf '\\n" + token + b' %s\\n\' "$?"\n'
         await shell.write(line, timeout=timeout, operation=operation)
         payload = await shell.read_until(token, timeout=timeout, operation=operation)
@@ -665,10 +677,18 @@ class FastAdbSession:
             await self._restore_touch_writer(deadline, start, operation)
 
     async def _run(
-        self, command: str, *, deadline: float | None, start: float, operation: str
+        self,
+        command: str,
+        *,
+        deadline: float | None,
+        start: float,
+        operation: str,
+        cap: float | None = None,
     ) -> tuple[str, int]:
         await self._ensure_shell(deadline, start, operation)
         timeout = self._remaining(deadline, start, operation)
+        if cap is not None and (timeout is None or timeout > cap):
+            timeout = cap
         try:
             payload, rc = await self._raw_command(command, timeout=timeout, operation=operation)
         except (EOFError, BrokenPipeError) as exc:
@@ -676,8 +696,16 @@ class FastAdbSession:
             raise DeviceStateError(serial=self.serial, state="disconnected") from exc
         return payload.decode("utf-8", errors="replace"), rc
 
-    async def _run_ok(self, command: str, *, deadline: float | None, start: float, operation: str) -> str:
-        text, rc = await self._run(command, deadline=deadline, start=start, operation=operation)
+    async def _run_ok(
+        self,
+        command: str,
+        *,
+        deadline: float | None,
+        start: float,
+        operation: str,
+        cap: float | None = None,
+    ) -> str:
+        text, rc = await self._run(command, deadline=deadline, start=start, operation=operation, cap=cap)
         if rc != 0:
             raise VendorCommandError(
                 command=[*self._prefix(), "-s", self.serial, "shell", command],
@@ -713,6 +741,7 @@ class FastAdbSession:
                 deadline=deadline,
                 start=start,
                 operation="open",
+                cap=_RAW_PROBE_TIMEOUT_S,
             )
             probe = parse_raw_probe(text, sdk=self._sdk)
             if probe.pixel_format not in _RAW_FORMATS:
@@ -829,9 +858,12 @@ class FastAdbSession:
             except (EOFError, BrokenPipeError) as exc:
                 await self._close_handles()
                 raise DeviceStateError(serial=self.serial, state="disconnected") from exc
-            except OperationTimeoutError:
+            except OperationTimeoutError as exc:
+                # The header read is capped, so a dead/blocked screencap still
+                # leaves budget for the PNG fallback. Keep RAW for later calls;
+                # close the wedged shell to discard a partially-written frame.
                 await self._close_handles()
-                raise
+                logger.debug("fast raw capture timed out; falling back to PNG: %s", sanitize(str(exc)))
             except (VendorCommandError, ValueError, InvalidArgumentError) as exc:
                 logger.debug("fast raw capture failed; falling back to PNG: %s", sanitize(str(exc)))
                 self._caps.discard(FastCapability.RAW_SCREENSHOT)
@@ -843,13 +875,13 @@ class FastAdbSession:
         if shell is None or not shell.alive:
             raise EOFError("fast shell is not running")
         self._seq += 1
-        token = f"__EMUCTL_{_NONCE}_{self._seq}__".encode()
+        token = f"__EMUCTL_{self._nonce}_{self._seq}__".encode()
         line = b"screencap; printf '\\n" + token + b' %s\\n\' "$?"\n'
         timeout = self._remaining(deadline, start, "screenshot")
         await shell.write(line, timeout=timeout, operation="screenshot")
         header = await shell.read_exactly(
             self._raw_header_size,
-            timeout=self._remaining(deadline, start, "screenshot"),
+            timeout=self._remaining_capped(deadline, start, "screenshot", _RAW_HEADER_TIMEOUT_S),
             operation="screenshot",
         )
         header_words = [

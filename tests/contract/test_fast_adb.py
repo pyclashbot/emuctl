@@ -317,6 +317,25 @@ def test_raw_failure_falls_back_to_png_and_drops_capability(
     assert FastCapability.RAW_SCREENSHOT not in capabilities
 
 
+def test_raw_header_timeout_falls_back_and_keeps_capability(
+    device_bin: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executor = _ShellExecutor(device_bin[0], _png_stub())
+
+    async def body(session: FastAdbSession) -> tuple[Frame, frozenset[FastCapability]]:
+        _write_executable(
+            device_bin[0] / "screencap",
+            f'#!/bin/sh\nsleep 0.4\ncat "{device_bin[1]}"\n',
+        )
+        monkeypatch.setattr("emuctl.fast._RAW_HEADER_TIMEOUT_S", 0.05)
+        frame = await session.screenshot()
+        return frame, session.capabilities
+
+    frame, capabilities = asyncio.run(_with_session(executor, body))
+    assert frame.format is FrameFormat.PNG
+    assert FastCapability.RAW_SCREENSHOT in capabilities
+
+
 def test_tap_falls_back_to_input_when_no_touch_device(device_bin: tuple[Path, Path, Path]) -> None:
     executor = _ShellExecutor(device_bin[0], _png_stub())
 
