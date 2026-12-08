@@ -1,0 +1,433 @@
+"""Contract tests for the optional `FastAdbSession` (no adb, no hardware).
+
+The shell is a real `/bin/sh` speaking the session's framing protocol; stub
+executables on `PATH` stand in for the device-side tools. Binary `screencap`
+output is served from a fixture, so the header parse and BGRA conversion are
+exercised byte-for-byte.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import stat
+import struct
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from emuctl._proc import InteractiveProcess, ProcessResult
+from emuctl._sync import FastAdbSessionSync
+from emuctl.errors import ControllerClosedError, InvalidArgumentError
+from emuctl.fast import (
+    FastAdbSession,
+    FastCapability,
+    Frame,
+    FrameFormat,
+    TouchAxis,
+    TouchDevice,
+    build_swipe_events,
+    build_tap_events,
+    parse_getevent,
+    parse_raw_probe,
+    rgba_to_bgra,
+)
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell fixtures")
+
+SERIAL = "127.0.0.1:5582"
+WIDTH = 4
+HEIGHT = 3
+PIXEL = bytes((10, 20, 30, 255))
+
+
+def _raw_frame() -> bytes:
+    header = struct.pack("<iiii", WIDTH, HEIGHT, 1, 1)
+    return header + PIXEL * (WIDTH * HEIGHT)
+
+
+def _png_stub() -> bytes:
+    ihdr = struct.pack(">IIBBBBB", WIDTH, HEIGHT, 8, 6, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + ihdr + b"\x00\x00\x00\x00"
+
+
+GETEVENT_POWER_ONLY = """\
+add device 1: /dev/input/event0
+  name:     "Power Button"
+  events:
+    KEY (0001): 0074
+  input props:
+    <none>
+"""
+
+GETEVENT_MULTITOUCH = """\
+add device 1: /dev/input/event0
+  name:     "Power Button"
+  events:
+    KEY (0001): 0074
+  input props:
+    <none>
+add device 2: /dev/input/event3
+  name:     "virtio_input_multi_touch_1"
+  events:
+    KEY (0001): 014a
+    ABS (0003): 002f  : value 0, min 0, max 9, fuzz 0, flat 0, resolution 0
+                0030  : value 0, min 0, max 255, fuzz 0, flat 0, resolution 0
+                0035  : value 0, min 0, max 419, fuzz 0, flat 0, resolution 0
+                0036  : value 0, min 0, max 633, fuzz 0, flat 0, resolution 0
+                0039  : value 0, min 0, max 65535, fuzz 0, flat 0, resolution 0
+                003a  : value 0, min 0, max 255, fuzz 0, flat 0, resolution 0
+  input props:
+    INPUT_PROP_DIRECT
+"""
+
+
+def _write_executable(path: Path, body: str) -> None:
+    path.write_text(body)
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+@pytest.fixture()
+def device_bin(tmp_path: Path) -> tuple[Path, Path, Path]:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    raw = tmp_path / "raw.bin"
+    raw.write_bytes(_raw_frame())
+    input_log = tmp_path / "input.log"
+    getevent = tmp_path / "getevent.txt"
+    getevent.write_text(GETEVENT_POWER_ONLY)
+    _write_executable(
+        bin_dir / "getprop",
+        "#!/bin/sh\n"
+        'case "$1" in\n'
+        "  ro.build.version.sdk) echo 34 ;;\n"
+        "  ro.product.cpu.abi) echo x86_64 ;;\n"
+        "  *) echo unknown ;;\n"
+        "esac\n",
+    )
+    _write_executable(bin_dir / "wm", f'#!/bin/sh\necho "Physical size: {WIDTH}x{HEIGHT}"\n')
+    _write_executable(bin_dir / "getevent", f'#!/bin/sh\ncat "{getevent}"\n')
+    _write_executable(bin_dir / "screencap", f'#!/bin/sh\ncat "{raw}"\n')
+    _write_executable(bin_dir / "input", f'#!/bin/sh\necho "$@" >> "{input_log}"\n')
+    return bin_dir, raw, input_log
+
+
+class _ShellExecutor:
+    """Duck-typed ProcessExecutor: a real POSIX shell behind the adb argv."""
+
+    def __init__(self, bin_dir: Path, png: bytes) -> None:
+        self.env = {"PATH": f"{bin_dir}:/usr/bin:/bin"}
+        self.png = png
+        self.spawns: list[list[str]] = []
+        self.runs: list[list[str]] = []
+        self._procs: list[InteractiveProcess] = []
+
+    async def spawn_interactive(self, argv: list[str], *, operation: str) -> InteractiveProcess:
+        self.spawns.append(list(argv))
+        proc = await asyncio.create_subprocess_exec(
+            "/bin/sh",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=self.env,
+        )
+        handle = InteractiveProcess(proc, argv=argv, operation=operation)
+        self._procs.append(handle)
+        return handle
+
+    async def run(self, argv: list[str], *, operation: str, timeout: float | None) -> ProcessResult:
+        self.runs.append(list(argv))
+        assert argv[-2:] == ["screencap", "-p"]
+        return ProcessResult(stdout=self.png, stderr=b"", returncode=0)
+
+    async def close(self) -> None:
+        for handle in list(self._procs):
+            await handle.close()
+
+
+def _open(executor: _ShellExecutor, **kwargs: object) -> FastAdbSession:
+    session = FastAdbSession(SERIAL, _executor=executor, **kwargs)  # ty: ignore[invalid-argument-type]
+    asyncio.run(session.open())
+    return session
+
+
+# ── pure helpers ─────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("text", "sdk", "header_size", "colorspace"),
+    [
+        ("419 633 1 1", 34, 16, 1),
+        ("419 633 1", 29, 12, None),
+        ("419 633 1 0", 29, 16, 0),
+        ("419 633 1", 34, 16, None),
+    ],
+)
+def test_parse_raw_probe_header_sizes(text: str, sdk: int, header_size: int, colorspace: int | None) -> None:
+    probe = parse_raw_probe(text, sdk=sdk)
+    assert probe.width == 419
+    assert probe.height == 633
+    assert probe.pixel_format == 1
+    assert probe.header_size == header_size
+    assert probe.colorspace == colorspace
+
+
+@pytest.mark.parametrize("text", ["", "1 2", "0 633 1", "419 0 1", "99999 633 1"])
+def test_parse_raw_probe_rejects_implausible_headers(text: str) -> None:
+    with pytest.raises(InvalidArgumentError):
+        parse_raw_probe(text, sdk=34)
+
+
+def test_parse_raw_probe_rejects_unknown_pixel_format_when_asked_for_bpp() -> None:
+    probe = parse_raw_probe("419 633 4", sdk=34)
+    with pytest.raises(InvalidArgumentError):
+        _ = probe.bytes_per_pixel
+
+
+def test_rgba_to_bgra_swaps_red_and_blue() -> None:
+    assert rgba_to_bgra(bytes((10, 20, 30, 255, 1, 2, 3, 4))) == bytes((30, 20, 10, 255, 3, 2, 1, 4))
+    with pytest.raises(InvalidArgumentError):
+        rgba_to_bgra(b"\x00\x01\x02")
+
+
+def test_frame_validates_packed_size() -> None:
+    frame = Frame(data=b"\x00" * (WIDTH * HEIGHT * 4), width=WIDTH, height=HEIGHT, format=FrameFormat.BGRA)
+    assert frame.channels == 4
+    with pytest.raises(InvalidArgumentError):
+        Frame(data=b"\x00", width=WIDTH, height=HEIGHT, format=FrameFormat.BGRA)
+    assert Frame(data=b"png", width=1, height=1, format=FrameFormat.PNG).channels == 0
+
+
+def test_parse_getevent_prefers_multitouch_and_reads_axes() -> None:
+    devices = parse_getevent(GETEVENT_MULTITOUCH)
+    assert [device.path for device in devices] == ["/dev/input/event3"]
+    device = devices[0]
+    assert device.multitouch
+    assert device.name == "virtio_input_multi_touch_1"
+    assert device.axes[0x35] == TouchAxis(0, 419)
+    assert device.axes[0x36] == TouchAxis(0, 633)
+    assert 0x14A in device.keys
+
+
+def test_parse_getevent_ignores_non_touch_devices() -> None:
+    assert parse_getevent(GETEVENT_POWER_ONLY) == ()
+
+
+def _decode(data: bytes, bits: int = 64) -> list[tuple[int, int, int]]:
+    struct_format = struct.Struct("<qqHHi" if bits == 64 else "<llHHi")
+    size = struct_format.size
+    return [struct_format.unpack(data[index : index + size])[2:] for index in range(0, len(data), size)]
+
+
+def test_build_tap_events_uses_slot_tracking_pressure_and_release() -> None:
+    device = parse_getevent(GETEVENT_MULTITOUCH)[0]
+    down, up = build_tap_events(
+        device, x=419 - 1, y=633 - 1, screen_width=419, screen_height=633, tracking_id=7
+    )
+    events = _decode(down)
+    assert (3, 0x2F, 0) in events  # ABS_MT_SLOT
+    assert (3, 0x39, 7) in events  # ABS_MT_TRACKING_ID
+    assert (3, 0x35, 419) in events
+    assert (3, 0x36, 633) in events
+    assert (3, 0x3A, 127) in events  # pressure midpoint
+    assert (1, 0x14A, 1) in events  # BTN_TOUCH down
+    assert events[-1] == (0, 0, 0)  # SYN_REPORT
+    release = _decode(up)
+    assert (3, 0x39, -1) in release
+    assert (1, 0x14A, 0) in release
+    assert release[-1] == (0, 0, 0)
+
+
+def test_build_events_support_32_bit_structs() -> None:
+    device = parse_getevent(GETEVENT_MULTITOUCH)[0]
+    down, _ = build_tap_events(device, x=10, y=10, screen_width=419, screen_height=633, bits=32)
+    assert len(down) % 16 == 0
+
+
+def test_build_swipe_events_interpolates_and_releases() -> None:
+    device = parse_getevent(GETEVENT_MULTITOUCH)[0]
+    down, moves, up = build_swipe_events(
+        device, x1=0, y1=0, x2=400, y2=600, screen_width=419, screen_height=633, steps=4
+    )
+    xs = [_decode(move)[1][2] for move in moves]
+    assert xs == sorted(xs)
+    assert xs[-1] == 401
+    assert (3, 0x39, -1) in _decode(up)
+
+
+# ── session negotiation / fallback ──────────────────────────────────────────
+
+
+async def _with_session(executor: _ShellExecutor, body, **kwargs: Any):
+    session = FastAdbSession(SERIAL, _executor=executor, **kwargs)  # ty: ignore[invalid-argument-type]
+    await session.open()
+    try:
+        return await body(session)
+    finally:
+        await session.close()
+
+
+def test_open_negotiates_raw_screenshot(device_bin: tuple[Path, Path, Path]) -> None:
+    executor = _ShellExecutor(device_bin[0], _png_stub())
+
+    async def body(session: FastAdbSession) -> Frame:
+        assert session.capabilities == frozenset({FastCapability.RAW_SCREENSHOT})
+        assert session.screen_size == (WIDTH, HEIGHT)
+        assert session.sdk == 34
+        return await session.screenshot()
+
+    frame = asyncio.run(_with_session(executor, body))
+    assert frame.format is FrameFormat.BGRA
+    # R,G,B,A -> B,G,R,A
+    assert frame.data[:4] == bytes((30, 20, 10, 255))
+    assert len(frame.data) == WIDTH * HEIGHT * 4
+    assert executor.spawns and executor.spawns[0][-2:] == ["shell", "-T"]
+
+
+def test_open_without_raw_prefers_png(device_bin: tuple[Path, Path, Path]) -> None:
+    executor = _ShellExecutor(device_bin[0], _png_stub())
+
+    async def body(session: FastAdbSession) -> Frame:
+        assert session.capabilities == frozenset()
+        return await session.screenshot()
+
+    frame = asyncio.run(_with_session(executor, body, prefer_raw_screenshot=False))
+    assert frame.format is FrameFormat.PNG
+    assert frame.width == WIDTH and frame.height == HEIGHT
+    assert executor.runs and executor.runs[0][-3:] == ["exec-out", "screencap", "-p"]
+
+
+def test_raw_failure_falls_back_to_png_and_drops_capability(
+    device_bin: tuple[Path, Path, Path],
+) -> None:
+    executor = _ShellExecutor(device_bin[0], _png_stub())
+
+    async def body(session: FastAdbSession) -> tuple[Frame, frozenset[FastCapability]]:
+        async def broken(deadline: float | None, start: float) -> Frame:
+            raise ValueError("simulated raw corruption")
+
+        session._capture_raw = broken  # ty: ignore[invalid-assignment]
+        frame = await session.screenshot()
+        return frame, session.capabilities
+
+    frame, capabilities = asyncio.run(_with_session(executor, body))
+    assert frame.format is FrameFormat.PNG
+    assert FastCapability.RAW_SCREENSHOT not in capabilities
+
+
+def test_tap_falls_back_to_input_when_no_touch_device(device_bin: tuple[Path, Path, Path]) -> None:
+    executor = _ShellExecutor(device_bin[0], _png_stub())
+
+    async def body(session: FastAdbSession) -> None:
+        await session.tap(11, 22)
+
+    asyncio.run(_with_session(executor, body))
+    assert device_bin[2].read_text().split() == ["tap", "11", "22"]
+
+
+class _FakeWriter:
+    def __init__(self) -> None:
+        self.writes: list[bytes] = []
+        self.closed = False
+        self.alive = True
+        self.pid = 1
+
+    async def write(self, data: bytes, *, timeout: float | None = None, operation: str = "write") -> None:
+        self.writes.append(data)
+
+    async def close(self) -> None:
+        self.closed = True
+        self.alive = False
+
+
+def test_tap_uses_direct_touch_when_negotiated(device_bin: tuple[Path, Path, Path]) -> None:
+    executor = _ShellExecutor(device_bin[0], _png_stub())
+
+    async def body(session: FastAdbSession) -> _FakeWriter:
+        writer = _FakeWriter()
+        session._touch = parse_getevent(GETEVENT_MULTITOUCH)[0]
+        session._touch_writer = writer  # ty: ignore[invalid-assignment]
+        session._caps.add(FastCapability.DIRECT_TOUCH)
+        await session.tap(10, 20)
+        return writer
+
+    writer = asyncio.run(_with_session(executor, body))
+    assert len(writer.writes) == 2
+    down, up = _decode(writer.writes[0]), _decode(writer.writes[1])
+    assert down[-1] == (0, 0, 0)
+    assert (3, 0x39, -1) in up
+    assert not device_bin[2].exists() or "tap" not in device_bin[2].read_text()
+
+
+def test_reconnect_repairs_a_dead_shell(device_bin: tuple[Path, Path, Path]) -> None:
+    executor = _ShellExecutor(device_bin[0], _png_stub())
+
+    async def body(session: FastAdbSession) -> tuple[Frame, int]:
+        shell = session._shell
+        assert shell is not None
+        await shell.write(b"exit\n", timeout=1)
+        await asyncio.sleep(0.2)
+        frame = await session.screenshot()
+        return frame, len(executor.spawns)
+
+    frame, spawns = asyncio.run(_with_session(executor, body))
+    assert frame.format is FrameFormat.BGRA
+    assert spawns == 2
+
+
+def test_sync_facade_round_trip(device_bin: tuple[Path, Path, Path]) -> None:
+    executor = _ShellExecutor(device_bin[0], _png_stub())
+    facade = FastAdbSessionSync(SERIAL, _executor=executor)
+    facade.open()
+    assert FastCapability.RAW_SCREENSHOT in facade.capabilities
+    assert facade.screen_size == (WIDTH, HEIGHT)
+    frame = facade.screenshot()
+    assert frame.format is FrameFormat.BGRA
+    facade.tap(1, 2)
+    facade.close()
+    facade.close()
+    with pytest.raises(ControllerClosedError):
+        facade.screenshot()
+
+
+def test_use_before_open_is_rejected(device_bin: tuple[Path, Path, Path]) -> None:
+    executor = _ShellExecutor(device_bin[0], _png_stub())
+    session = FastAdbSession(SERIAL, _executor=executor)  # ty: ignore[invalid-argument-type]
+    with pytest.raises(InvalidArgumentError):
+        asyncio.run(session.screenshot())
+    asyncio.run(session.close())
+
+
+def test_constructor_rejects_bad_inputs() -> None:
+    with pytest.raises(InvalidArgumentError):
+        FastAdbSession("bad serial")
+    with pytest.raises(InvalidArgumentError):
+        FastAdbSession(SERIAL, adb_server_port=0)
+    with pytest.raises(InvalidArgumentError):
+        FastAdbSession(SERIAL, touch_device="/dev/input/mouse0")
+    with pytest.raises(InvalidArgumentError):
+        FastAdbSession(SERIAL, hold_ms=5000)
+
+
+def test_close_is_idempotent(device_bin: tuple[Path, Path, Path]) -> None:
+    executor = _ShellExecutor(device_bin[0], _png_stub())
+
+    async def scenario() -> None:
+        session = FastAdbSession(SERIAL, _executor=executor)  # ty: ignore[invalid-argument-type]
+        await session.open()
+        await session.close()
+        await session.close()
+        with pytest.raises(ControllerClosedError):
+            await session.open()
+
+    asyncio.run(scenario())
+
+
+def test_getevent_fixture_multitouch_device_parses_into_touch_device() -> None:
+    # Guard against the fixture drifting away from `getevent -p` output.
+    device = parse_getevent(GETEVENT_MULTITOUCH)[0]
+    assert isinstance(device, TouchDevice)
+    assert device.keys
+    assert os.fspath(Path(device.path)) == device.path

@@ -13,6 +13,12 @@ Before 1.0, a minor release may contain breaking changes; those are called out b
 - `CHANGELOG.md`, maintained by hand, with an entry for every user-visible change.
 - Google Play Games on PC backend adapter (`google-play:<serial>`): bundled-ADB discovery, interaction, and display configuration on Windows (boot stays gated).
 - BlueStacks Air backend adapter (`bluestacks-air:<instance>`): macOS lifecycle, configuration, and discovery through the BlueStacks conf store.
+- Optional `FastAdbSession` (`emuctl.fast`, plus the sync `open_session_sync()`): one
+  persistent `adb shell` per device, raw `screencap` capture (12/16-byte header parsed in
+  place, BGR(A) output, no PNG encode), direct `/dev/input/eventN` touch with
+  `input tap`/`input swipe` fallback, negotiated `RAW_SCREENSHOT`/`DIRECT_TOUCH`
+  capabilities, and shell reconnect. It is additive: `AdbController`'s
+  `screenshot()`/`click()` contract is unchanged.
 
 ## [0.1.0] - 2026-11-23
 
