@@ -71,7 +71,7 @@ layers = [
   "cli",
   "backends",
   # `:` = one non-independent core tier (timing→errors→waits…); `|` would forbid intra-core imports.
-  "config : log : png : port : errors : timing : waits : _proc : _serials : _identification : _sync : _discovery : _platforms : _adb",
+  "config : log : png : port : errors : timing : waits : _proc : _serials : _identification : _sync : _discovery : _platforms : _adb : fast",
 ]
 # Exhaustiveness is what keeps this list honest: every module in the package
 # must be declared in a layer, so a new module (cli/… included) that is not
