@@ -39,6 +39,7 @@ from emuctl._serials import validate_serial
 from emuctl.errors import (
     ControllerClosedError,
     DeviceStateError,
+    ExecutableNotFoundError,
     InvalidArgumentError,
     OperationTimeoutError,
     VendorCommandError,
@@ -231,11 +232,13 @@ def parse_raw_probe(text: str, *, sdk: int | None = None) -> RawProbe:
         raise InvalidArgumentError(parameter="probe", constraint="screencap frame exceeds the byte ceiling")
     colorspace: int | None = None
     header_size = 12
-    if len(values) >= 4 and 0 <= values[3] <= 8:
+    if sdk is not None:
+        header_size = 16 if sdk >= 30 else 12
+    elif len(values) >= 4 and 0 <= values[3] <= 8:
         colorspace = values[3]
         header_size = 16
-    elif sdk is not None and sdk >= 30:
-        header_size = 16
+    if len(values) >= 4 and 0 <= values[3] <= 8:
+        colorspace = values[3]
     return RawProbe(
         width=width,
         height=height,
@@ -315,6 +318,26 @@ def parse_getevent(text: str) -> tuple[TouchDevice, ...]:
     return tuple(sorted(devices, key=rank, reverse=True))
 
 
+def _can_release(device: TouchDevice) -> bool:
+    """A touch device is usable only if we can express a finger lift."""
+    return (device.multitouch and _ABS_MT_TRACKING_ID in device.axes) or _BTN_TOUCH in device.keys
+
+
+_32BIT_MACHINES: Final[frozenset[str]] = frozenset({"i386", "i486", "i586", "i686", "x86", "armv7l", "armv8l"})
+
+
+def _detect_bits(abi: str, machine: str) -> int:
+    """Event struct size follows the kernel word size, not the userspace ABI.
+
+    `uname -m` reports the kernel architecture; only fall back to the ABI when
+    the machine string is unknown. A 32-bit userspace on a 64-bit kernel (the
+    reverse is rare) must still use 24-byte `input_event` records.
+    """
+    if machine:
+        return 32 if machine.lower() in _32BIT_MACHINES else 64
+    return 32 if abi in ("x86", "armeabi-v7a") else 64
+
+
 def _event_struct(bits: int) -> struct.Struct:
     return struct.Struct("<qqHHi" if bits == 64 else "<llHHi")
 
@@ -324,9 +347,9 @@ def _event(struct_format: struct.Struct, event_type: int, code: int, value: int)
 
 
 def _axis_value(value: int, extent: int, axis: TouchAxis) -> int:
-    if extent <= 1 or axis.maximum <= axis.minimum:
+    if extent <= 0 or axis.maximum <= axis.minimum:
         return axis.minimum
-    scaled = axis.minimum + round((value / (extent - 1)) * (axis.maximum - axis.minimum))
+    scaled = axis.minimum + round(value * (axis.maximum - axis.minimum) / extent)
     return min(axis.maximum, max(axis.minimum, scaled))
 
 
@@ -422,6 +445,8 @@ def build_swipe_events(
     """Return `(down, moves, up)`; the caller paces `moves` over the duration."""
     if steps < 1:
         raise InvalidArgumentError(parameter="steps", constraint="must be >= 1")
+    if not _can_release(device):
+        raise InvalidArgumentError(parameter="device", constraint="cannot express a release")
     struct_format = _event_struct(bits)
     down = b"".join(_position_events(device, struct_format, x1, y1, screen_width, screen_height, tracking_id))
     moves: list[bytes] = []
@@ -527,6 +552,7 @@ class FastAdbSession:
         self._nonce = f"{_NONCE}{os.urandom(4).hex()}"
         self._opened = False
         self._closed = False
+        self._lock = asyncio.Lock()
 
     # ── lifecycle ───────────────────────────────────────────────────────────
 
@@ -612,19 +638,21 @@ class FastAdbSession:
         left = self._remaining(deadline, start, operation)
         return cap if left is None else min(left, cap)
 
-    async def _spawn_shell(self, *, no_pty: bool, timeout: float | None) -> InteractiveProcess:
-        argv = [*self._prefix(), "-s", self.serial, "shell"]
-        if no_pty:
-            argv.append("-T")
+    async def _spawn_shell(self, *, timeout: float | None) -> InteractiveProcess:
+        argv = [*self._prefix(), "-s", self.serial, "shell", "-T"]
         logger.debug("fast shell spawn argv=%s", [sanitize(part) for part in argv])
-        shell = await self._executor.spawn_interactive(argv, operation="fast_shell")
-        await shell.write(b"id -u\n", timeout=timeout, operation="fast_shell")
         try:
+            shell = await self._executor.spawn_interactive(argv, operation="fast_shell")
+        except OSError as exc:
+            raise ExecutableNotFoundError(
+                tool=argv[0],
+                searched=[argv[0]],
+                detail=f"could not execute the adb binary: {type(exc).__name__}",
+            ) from exc
+        try:
+            await shell.write(b"id -u\n", timeout=timeout, operation="fast_shell")
             payload = await shell.read_until(b"\n", timeout=timeout, operation="fast_shell")
-        except (EOFError, BrokenPipeError):
-            await shell.close()
-            raise
-        except OperationTimeoutError:
+        except BaseException:
             await shell.close()
             raise
         text = payload.decode("utf-8", errors="replace").strip()
@@ -643,15 +671,9 @@ class FastAdbSession:
         self._ensure_not_closed()
         timeout = self._remaining(deadline, start, "open")
         try:
-            shell = await self._spawn_shell(no_pty=True, timeout=timeout)
-        except (EOFError, BrokenPipeError, DeviceStateError):
-            # A genuine dead transport fails both attempts; an older adb that
-            # rejects `shell -T` only fails the first.
-            timeout = self._remaining(deadline, start, "open")
-            try:
-                shell = await self._spawn_shell(no_pty=False, timeout=timeout)
-            except (EOFError, BrokenPipeError, DeviceStateError) as fallback_exc:
-                raise DeviceStateError(serial=self.serial, state="disconnected") from fallback_exc
+            shell = await self._spawn_shell(timeout=timeout)
+        except (EOFError, BrokenPipeError) as exc:
+            raise DeviceStateError(serial=self.serial, state="disconnected") from exc
         self._shell = shell
 
     async def _raw_command(self, command: str, *, timeout: float | None, operation: str) -> tuple[bytes, int]:
@@ -691,7 +713,15 @@ class FastAdbSession:
             timeout = cap
         try:
             payload, rc = await self._raw_command(command, timeout=timeout, operation=operation)
-        except (EOFError, BrokenPipeError) as exc:
+        except (EOFError, BrokenPipeError, ConnectionResetError) as exc:
+            await self._close_handles()
+            raise DeviceStateError(serial=self.serial, state="disconnected") from exc
+        except OperationTimeoutError:
+            # A timed-out command leaves its response in the pipe; the next
+            # framed read would start mid-stream. Reconnect on the next op.
+            await self._close_handles()
+            raise
+        except OSError as exc:
             await self._close_handles()
             raise DeviceStateError(serial=self.serial, state="disconnected") from exc
         return payload.decode("utf-8", errors="replace"), rc
@@ -707,11 +737,13 @@ class FastAdbSession:
     ) -> str:
         text, rc = await self._run(command, deadline=deadline, start=start, operation=operation, cap=cap)
         if rc != 0:
+            shell = self._shell
+            excerpt = "" if shell is None else sanitize(shell.stderr_tail.decode("utf-8", errors="replace"))
             raise VendorCommandError(
                 command=[*self._prefix(), "-s", self.serial, "shell", command],
                 returncode=rc,
                 output_reason="exit",
-                stderr_excerpt=sanitize(text[-200:]),
+                stderr_excerpt=excerpt,
             )
         return text
 
@@ -724,7 +756,8 @@ class FastAdbSession:
         self._sdk = int(sdk_text.strip()) if sdk_text.strip().isdigit() else None
 
         abi = await self._run_ok("getprop ro.product.cpu.abi", deadline=deadline, start=start, operation="open")
-        self._bits = 32 if abi.strip() in ("x86", "armeabi-v7a") else 64
+        machine = await self._run_ok("uname -m", deadline=deadline, start=start, operation="open")
+        self._bits = _detect_bits(abi.strip(), machine.strip())
 
         size_text = await self._run_ok("wm size", deadline=deadline, start=start, operation="open")
         self._screen_size = _parse_wm_size(size_text)
@@ -747,7 +780,12 @@ class FastAdbSession:
             if probe.pixel_format not in _RAW_FORMATS:
                 logger.debug("fast raw unsupported pixel_format=%s", probe.pixel_format)
                 return
-        except (VendorCommandError, InvalidArgumentError, OperationTimeoutError) as exc:
+        except OperationTimeoutError as exc:
+            # The response is still in the pipe; reconnect before the next probe.
+            await self._close_handles()
+            logger.debug("fast raw probe timed out: %s", sanitize(str(exc)))
+            return
+        except (VendorCommandError, InvalidArgumentError) as exc:
             logger.debug("fast raw probe failed: %s", sanitize(str(exc)))
             return
         self._raw_header_size = probe.header_size
@@ -765,14 +803,21 @@ class FastAdbSession:
         try:
             text = await self._run_ok("getevent -p", deadline=deadline, start=start, operation="open")
             devices = parse_getevent(text)
-        except (VendorCommandError, OperationTimeoutError) as exc:
+        except OperationTimeoutError as exc:
+            await self._close_handles()
+            logger.debug("fast getevent probe timed out: %s", sanitize(str(exc)))
+            return
+        except VendorCommandError as exc:
             logger.debug("fast getevent probe failed: %s", sanitize(str(exc)))
             return
         if self._forced_touch_device is not None:
             devices = tuple(device for device in devices if device.path == self._forced_touch_device)
-        device = next((item for item in devices if item.multitouch or item.single_touch), None)
+        device = next(
+            (item for item in devices if (item.multitouch or item.single_touch) and _can_release(item)),
+            None,
+        )
         if device is None:
-            logger.debug("fast direct touch unavailable: no touch device")
+            logger.debug("fast direct touch unavailable: no releasable touch device")
             return
         command = await self._touch_writer_command(device.path, deadline, start)
         if command is None:
@@ -810,12 +855,15 @@ class FastAdbSession:
     ) -> InteractiveProcess | None:
         timeout = self._remaining(deadline, start, "open")
         argv = [*self._prefix(), "-s", self.serial, "shell", "-T", command]
+        writer: InteractiveProcess | None = None
         try:
             writer = await self._executor.spawn_interactive(argv, operation="fast_touch")
             probe = _event(_event_struct(self._bits), _EV_SYN, _SYN_REPORT, 0)
             await writer.write(probe, timeout=timeout, operation="fast_touch")
             await asyncio.sleep(0.08)
         except (EOFError, BrokenPipeError, OSError, OperationTimeoutError):
+            if writer is not None:
+                await writer.close()
             return None
         if not writer.alive:
             await writer.close()
@@ -845,6 +893,10 @@ class FastAdbSession:
     # ── capture ─────────────────────────────────────────────────────────────
 
     async def screenshot(self, *, timeout: TimeoutParam = DEFAULT) -> Frame:
+        async with self._lock:
+            return await self._screenshot(timeout=timeout)
+
+    async def _screenshot(self, *, timeout: TimeoutParam = DEFAULT) -> Frame:
         budget = resolve_timeout(timeout, SNAPSHOT_TIMEOUT, operation="screenshot")
         self._ensure_not_closed()
         if not self._opened:
@@ -902,8 +954,11 @@ class FastAdbSession:
         marker = await shell.read_until(
             b"\n", timeout=self._remaining(deadline, start, "screenshot"), operation="screenshot"
         )
-        rc_token = marker.strip().split()
-        rc = int(rc_token[-1]) if rc_token and rc_token[-1].isdigit() else -1
+        if not marker.startswith(token):
+            await self._close_handles()
+            raise DeviceStateError(serial=self.serial, state="disconnected")
+        rc_token = marker[len(token) :].strip().split()
+        rc = int(rc_token[0]) if rc_token and rc_token[0].isdigit() else -1
         if rc != 0:
             raise VendorCommandError(
                 command=[*self._prefix(), "-s", self.serial, "shell", "screencap"],
@@ -943,6 +998,10 @@ class FastAdbSession:
     # ── input ───────────────────────────────────────────────────────────────
 
     async def tap(self, x: int, y: int, *, timeout: TimeoutParam = DEFAULT) -> None:
+        async with self._lock:
+            await self._tap(x, y, timeout=timeout)
+
+    async def _tap(self, x: int, y: int, *, timeout: TimeoutParam = DEFAULT) -> None:
         budget = resolve_timeout(timeout, INTERACTION_TIMEOUT, operation="tap")
         _require_coord("x", x)
         _require_coord("y", y)
@@ -956,10 +1015,54 @@ class FastAdbSession:
             try:
                 await self._direct_tap(x, y, deadline, start)
                 return
-            except (EOFError, BrokenPipeError, OSError) as exc:
+            except (EOFError, BrokenPipeError, OSError, OperationTimeoutError) as exc:
                 await self._drop_touch_writer()
                 logger.debug("fast direct touch writer failed: %s", sanitize(str(exc)))
         await self._input_tap(x, y, deadline, start)
+
+    async def _sleep_with_deadline(
+        self, seconds: float, deadline: float | None, start: float, operation: str
+    ) -> None:
+        if seconds <= 0:
+            return
+        if deadline is None:
+            await asyncio.sleep(seconds)
+            return
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise OperationTimeoutError(
+                operation=operation, deadline=deadline, elapsed=time.monotonic() - start
+            )
+        await asyncio.sleep(min(seconds, left))
+
+    async def _release_after_failure(self, device: TouchDevice, x: int, y: int, size: tuple[int, int]) -> None:
+        """Best-effort finger lift after a direct-touch write failed mid-gesture."""
+        writer = self._touch_writer
+        if writer is not None and writer.alive:
+            try:
+                _, up = build_tap_events(
+                    device,
+                    x=x,
+                    y=y,
+                    screen_width=size[0],
+                    screen_height=size[1],
+                    tracking_id=self._tracking_id,
+                    bits=self._bits,
+                )
+                await writer.write(up, timeout=2.0, operation="tap")
+                return
+            except Exception as exc:
+                logger.debug("fast direct release via event writer failed: %s", sanitize(str(exc)))
+        try:
+            await self._run(
+                "input motionevent UP 0 0",
+                deadline=None,
+                start=time.monotonic(),
+                operation="tap",
+                cap=2.0,
+            )
+        except Exception:
+            logger.debug("fast pointer release failed serial=%s", sanitize(self.serial))
 
     async def _direct_tap(self, x: int, y: int, deadline: float | None, start: float) -> None:
         writer = self._touch_writer
@@ -977,10 +1080,16 @@ class FastAdbSession:
             tracking_id=self._tracking_id,
             bits=self._bits,
         )
-        timeout = self._remaining(deadline, start, "tap")
-        await writer.write(down, timeout=timeout, operation="tap")
-        await asyncio.sleep(self._hold_ms / 1000)
-        await writer.write(up, timeout=self._remaining(deadline, start, "tap"), operation="tap")
+        pressed = False
+        try:
+            await writer.write(down, timeout=self._remaining(deadline, start, "tap"), operation="tap")
+            pressed = True
+            await self._sleep_with_deadline(self._hold_ms / 1000, deadline, start, "tap")
+            await writer.write(up, timeout=self._remaining(deadline, start, "tap"), operation="tap")
+        except BaseException:
+            if pressed:
+                await self._release_after_failure(device, x, y, size)
+            raise
 
     async def _drop_touch_writer(self) -> None:
         if self._touch_writer is not None:
@@ -992,6 +1101,19 @@ class FastAdbSession:
         await self._run_ok(f"input tap {x} {y}", deadline=deadline, start=start, operation="tap")
 
     async def swipe(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        *,
+        duration_ms: int = 300,
+        timeout: TimeoutParam = DEFAULT,
+    ) -> None:
+        async with self._lock:
+            await self._swipe(x1, y1, x2, y2, duration_ms=duration_ms, timeout=timeout)
+
+    async def _swipe(
         self,
         x1: int,
         y1: int,
@@ -1018,7 +1140,7 @@ class FastAdbSession:
             try:
                 await self._direct_swipe(x1, y1, x2, y2, duration_ms, deadline, start)
                 return
-            except (EOFError, BrokenPipeError, OSError) as exc:
+            except (EOFError, BrokenPipeError, OSError, OperationTimeoutError) as exc:
                 await self._drop_touch_writer()
                 logger.debug("fast direct touch writer failed: %s", sanitize(str(exc)))
         await self._run_ok(
@@ -1055,13 +1177,20 @@ class FastAdbSession:
             tracking_id=self._tracking_id,
             bits=self._bits,
         )
-        await writer.write(down, timeout=self._remaining(deadline, start, "swipe"), operation="swipe")
-        await asyncio.sleep(max(self._hold_ms, 10) / 1000)
-        segment = max(duration_ms, 0) / 1000 / len(moves)
-        for move in moves:
-            await asyncio.sleep(segment)
-            await writer.write(move, timeout=self._remaining(deadline, start, "swipe"), operation="swipe")
-        await writer.write(up, timeout=self._remaining(deadline, start, "swipe"), operation="swipe")
+        pressed = False
+        try:
+            await writer.write(down, timeout=self._remaining(deadline, start, "swipe"), operation="swipe")
+            pressed = True
+            await self._sleep_with_deadline(max(self._hold_ms, 10) / 1000, deadline, start, "swipe")
+            segment = max(duration_ms, 0) / 1000 / len(moves)
+            for move in moves:
+                await self._sleep_with_deadline(segment, deadline, start, "swipe")
+                await writer.write(move, timeout=self._remaining(deadline, start, "swipe"), operation="swipe")
+            await writer.write(up, timeout=self._remaining(deadline, start, "swipe"), operation="swipe")
+        except BaseException:
+            if pressed:
+                await self._release_after_failure(device, x2, y2, size)
+            raise
 
     # ── diagnostics ─────────────────────────────────────────────────────────
 

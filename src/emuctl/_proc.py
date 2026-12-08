@@ -199,6 +199,7 @@ class InteractiveProcess:
         self._buffer = bytearray()
         self._stderr_tail = bytearray()
         self._closed = False
+        self._desynced = False
         self._stderr_task = asyncio.get_running_loop().create_task(
             _drain_stderr(proc.stderr, self._stderr_tail)
         )
@@ -213,7 +214,11 @@ class InteractiveProcess:
 
     @property
     def alive(self) -> bool:
-        return not self._closed and self._proc.returncode is None
+        return not self._closed and not self._desynced and self._proc.returncode is None
+
+    @property
+    def desynced(self) -> bool:
+        return self._desynced
 
     @property
     def stderr_tail(self) -> bytes:
@@ -241,7 +246,11 @@ class InteractiveProcess:
                     elapsed=time.monotonic() - start,
                 )
         if remaining is None:
-            chunk = await stdout.read(65536)
+            try:
+                chunk = await stdout.read(65536)
+            except asyncio.CancelledError:
+                self._desynced = True
+                raise
         else:
             try:
                 chunk = await asyncio.wait_for(stdout.read(65536), remaining)
@@ -251,12 +260,15 @@ class InteractiveProcess:
                     deadline=deadline,
                     elapsed=time.monotonic() - start,
                 ) from None
+            except asyncio.CancelledError:
+                self._desynced = True
+                raise
         if not chunk:
             raise EOFError(f"{operation}: interactive child closed stdout")
         self._buffer.extend(chunk)
 
     async def write(self, data: bytes, *, timeout: float | None = None, operation: str = "write") -> None:
-        if self._closed:
+        if self._closed or self._desynced:
             raise EOFError("interactive child already closed")
         stdin = self._proc.stdin
         if stdin is None:
@@ -280,7 +292,13 @@ class InteractiveProcess:
                 await asyncio.wait_for(stdin.drain(), remaining)
         except (BrokenPipeError, ConnectionResetError):
             raise
+        except asyncio.CancelledError:
+            self._desynced = True
+            raise
         except TimeoutError:
+            # The bytes may still be queued in the transport; the stream is not
+            # safe to reuse for framed reads.
+            self._desynced = True
             raise OperationTimeoutError(
                 operation=operation,
                 deadline=deadline,
@@ -292,6 +310,8 @@ class InteractiveProcess:
     async def read_exactly(self, size: int, *, timeout: float | None = None, operation: str = "read") -> bytes:
         if size < 0:
             raise InvalidArgumentError(parameter="size", constraint="must be >= 0")
+        if self._desynced:
+            raise EOFError(f"{operation}: interactive stream is desynchronized")
         start = time.monotonic()
         deadline = self._deadline(timeout)
         while len(self._buffer) < size:
@@ -303,6 +323,8 @@ class InteractiveProcess:
     async def read_until(self, token: bytes, *, timeout: float | None = None, operation: str = "read") -> bytes:
         if not token:
             raise InvalidArgumentError(parameter="token", constraint="must be non-empty")
+        if self._desynced:
+            raise EOFError(f"{operation}: interactive stream is desynchronized")
         start = time.monotonic()
         deadline = self._deadline(timeout)
         while True:
@@ -317,15 +339,15 @@ class InteractiveProcess:
         if self._closed:
             return
         self._closed = True
-        if self._stderr_task is not None:
-            self._stderr_task.cancel()
-            with suppress(asyncio.CancelledError, Exception):
-                await self._stderr_task
         stdin = self._proc.stdin
         if stdin is not None:
             with suppress(Exception):
                 stdin.close()
         await _reap(self._proc)
+        if self._stderr_task is not None:
+            self._stderr_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await self._stderr_task
         if self._on_close is not None:
             self._on_close(self)
         logger.debug(
@@ -447,11 +469,16 @@ class ProcessExecutor:
         )
         proc = await self._spawn_interactive_fn(args)
         self._track(proc)
+
+        def _forget(closed: InteractiveProcess) -> None:
+            self._interactive.discard(closed)
+            self._untrack(proc)
+
         handle = InteractiveProcess(
             proc,
             argv=args,
             operation=operation,
-            on_close=lambda closed: self._interactive.discard(closed),
+            on_close=_forget,
         )
         self._interactive.add(handle)
         return handle

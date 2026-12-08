@@ -103,6 +103,26 @@ def test_executor_close_sweeps_interactive_children() -> None:
     assert asyncio.run(scenario()) is False
 
 
+def test_cancelled_read_marks_the_stream_desynchronized() -> None:
+    async def scenario() -> None:
+        executor = ProcessExecutor()
+        handle = await executor.spawn_interactive(["/bin/sh"], operation="test")
+        await handle.write(b"sleep 5; printf 'late\\n'\n", timeout=1)
+        task = asyncio.ensure_future(handle.read_until(b"late\n", timeout=10))
+        await asyncio.sleep(0.1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert handle.desynced
+        assert not handle.alive
+        with pytest.raises(EOFError):
+            await handle.read_exactly(1, timeout=1)
+        await handle.close()
+        await executor.close()
+
+    asyncio.run(scenario())
+
+
 def test_write_after_close_raises_eof() -> None:
     async def scenario() -> None:
         executor = ProcessExecutor()
