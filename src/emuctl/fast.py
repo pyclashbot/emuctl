@@ -329,9 +329,11 @@ _32BIT_MACHINES: Final[frozenset[str]] = frozenset({"i386", "i486", "i586", "i68
 def _detect_bits(abi: str, machine: str) -> int:
     """Event struct size follows the kernel word size, not the userspace ABI.
 
-    `uname -m` reports the kernel architecture; only fall back to the ABI when
-    the machine string is unknown. A 32-bit userspace on a 64-bit kernel (the
-    reverse is rare) must still use 24-byte `input_event` records.
+    `uname -m` runs inside the same shell that writes the events, so it reports
+    the compatibility personality of the writing process (i686/armv8l for a
+    32-bit personality on a 64-bit kernel), which is what `in_compat_syscall()`
+    uses to pick 16- or 24-byte records. Fall back to the ABI only when the
+    machine string is empty.
     """
     if machine:
         return 32 if machine.lower() in _32BIT_MACHINES else 64
@@ -497,7 +499,8 @@ class FastAdbSession:
     dies mid-run the next operation repairs the shell once (reconnect) or raises
     `DeviceStateError(serial, "disconnected")`.
 
-    Not internally synchronized: issue one operation at a time per session.
+    `screenshot`/`tap`/`swipe` serialize on an internal lock; `open()` and
+    `close()` are not re-entrant with a running operation.
     """
 
     def __init__(
@@ -653,7 +656,7 @@ class FastAdbSession:
             await shell.write(b"id -u\n", timeout=timeout, operation="fast_shell")
             payload = await shell.read_until(b"\n", timeout=timeout, operation="fast_shell")
         except BaseException:
-            await shell.close()
+            await asyncio.shield(shell.close())
             raise
         text = payload.decode("utf-8", errors="replace").strip()
         if not text.isdigit():
@@ -672,7 +675,7 @@ class FastAdbSession:
         timeout = self._remaining(deadline, start, "open")
         try:
             shell = await self._spawn_shell(timeout=timeout)
-        except (EOFError, BrokenPipeError) as exc:
+        except (EOFError, OSError) as exc:
             raise DeviceStateError(serial=self.serial, state="disconnected") from exc
         self._shell = shell
 
@@ -713,17 +716,14 @@ class FastAdbSession:
             timeout = cap
         try:
             payload, rc = await self._raw_command(command, timeout=timeout, operation=operation)
-        except (EOFError, BrokenPipeError, ConnectionResetError) as exc:
-            await self._close_handles()
+        except (EOFError, OSError) as exc:
+            await asyncio.shield(self._close_handles())
             raise DeviceStateError(serial=self.serial, state="disconnected") from exc
         except OperationTimeoutError:
             # A timed-out command leaves its response in the pipe; the next
             # framed read would start mid-stream. Reconnect on the next op.
-            await self._close_handles()
+            await asyncio.shield(self._close_handles())
             raise
-        except OSError as exc:
-            await self._close_handles()
-            raise DeviceStateError(serial=self.serial, state="disconnected") from exc
         return payload.decode("utf-8", errors="replace"), rc
 
     async def _run_ok(
@@ -750,16 +750,30 @@ class FastAdbSession:
     # ── capability negotiation ──────────────────────────────────────────────
 
     async def _probe(self, deadline: float | None, start: float) -> None:
-        sdk_text = await self._run_ok(
-            "getprop ro.build.version.sdk", deadline=deadline, start=start, operation="open"
-        )
+        try:
+            sdk_text = await self._run_ok(
+                "getprop ro.build.version.sdk", deadline=deadline, start=start, operation="open"
+            )
+        except VendorCommandError:
+            sdk_text = ""
         self._sdk = int(sdk_text.strip()) if sdk_text.strip().isdigit() else None
 
-        abi = await self._run_ok("getprop ro.product.cpu.abi", deadline=deadline, start=start, operation="open")
-        machine = await self._run_ok("uname -m", deadline=deadline, start=start, operation="open")
+        try:
+            abi = await self._run_ok(
+                "getprop ro.product.cpu.abi", deadline=deadline, start=start, operation="open"
+            )
+        except VendorCommandError:
+            abi = ""
+        try:
+            machine = await self._run_ok("uname -m", deadline=deadline, start=start, operation="open")
+        except VendorCommandError:
+            machine = ""
         self._bits = _detect_bits(abi.strip(), machine.strip())
 
-        size_text = await self._run_ok("wm size", deadline=deadline, start=start, operation="open")
+        try:
+            size_text = await self._run_ok("wm size", deadline=deadline, start=start, operation="open")
+        except VendorCommandError:
+            size_text = ""
         self._screen_size = _parse_wm_size(size_text)
 
         if self._prefer_raw:
@@ -907,8 +921,8 @@ class FastAdbSession:
         if FastCapability.RAW_SCREENSHOT in self._caps:
             try:
                 return await self._capture_raw(deadline, start)
-            except (EOFError, BrokenPipeError) as exc:
-                await self._close_handles()
+            except (EOFError, OSError) as exc:
+                await asyncio.shield(self._close_handles())
                 raise DeviceStateError(serial=self.serial, state="disconnected") from exc
             except OperationTimeoutError as exc:
                 # The header read is capped, so a dead/blocked screencap still
@@ -948,23 +962,24 @@ class FastAdbSession:
         payload = await shell.read_exactly(
             expected, timeout=self._remaining(deadline, start, "screenshot"), operation="screenshot"
         )
-        await shell.read_until(
+        tail = await shell.read_exactly(
+            1 + len(token),
+            timeout=self._remaining(deadline, start, "screenshot"),
+            operation="screenshot",
+        )
+        if tail != b"\n" + token:
+            await asyncio.shield(self._close_handles())
+            raise ValueError("screencap frame did not end at the expected token")
+        rc_text = await shell.read_until(
             b"\n", timeout=self._remaining(deadline, start, "screenshot"), operation="screenshot"
         )
-        marker = await shell.read_until(
-            b"\n", timeout=self._remaining(deadline, start, "screenshot"), operation="screenshot"
-        )
-        if not marker.startswith(token):
-            await self._close_handles()
-            raise DeviceStateError(serial=self.serial, state="disconnected")
-        rc_token = marker[len(token) :].strip().split()
-        rc = int(rc_token[0]) if rc_token and rc_token[0].isdigit() else -1
+        rc = int(rc_text.strip()) if rc_text.strip().isdigit() else -1
         if rc != 0:
             raise VendorCommandError(
                 command=[*self._prefix(), "-s", self.serial, "shell", "screencap"],
                 returncode=rc,
                 output_reason="exit",
-                stderr_excerpt=sanitize(marker.decode("utf-8", errors="replace")[-200:]),
+                stderr_excerpt=sanitize(rc_text.decode("utf-8", errors="replace")[-200:]),
             )
         data = _convert_raw(payload, probe)
         frame_format = FrameFormat.BGR if probe.bytes_per_pixel == 3 else FrameFormat.BGRA
@@ -974,7 +989,14 @@ class FastAdbSession:
     async def _capture_png(self, deadline: float | None, start: float) -> Frame:
         timeout = self._remaining(deadline, start, "screenshot")
         argv = [*self._prefix(), "-s", self.serial, "exec-out", "screencap", "-p"]
-        result = await self._executor.run(argv, operation="screenshot", timeout=timeout)
+        try:
+            result = await self._executor.run(argv, operation="screenshot", timeout=timeout)
+        except OSError as exc:
+            raise ExecutableNotFoundError(
+                tool=argv[0],
+                searched=[argv[0]],
+                detail=f"could not execute the adb binary: {type(exc).__name__}",
+            ) from exc
         if result.returncode != 0:
             raise VendorCommandError(
                 command=argv,
@@ -1086,9 +1108,17 @@ class FastAdbSession:
             pressed = True
             await self._sleep_with_deadline(self._hold_ms / 1000, deadline, start, "tap")
             await writer.write(up, timeout=self._remaining(deadline, start, "tap"), operation="tap")
-        except BaseException:
+        except asyncio.CancelledError:
             if pressed:
+                await asyncio.shield(self._release_after_failure(device, x, y, size))
+            raise
+        except BaseException as exc:
+            if pressed:
+                # The down reached the device and the release completes the tap;
+                # retrying through `input tap` would inject a second one.
                 await self._release_after_failure(device, x, y, size)
+                logger.debug("fast direct tap completed via best-effort release: %s", sanitize(str(exc)))
+                return
             raise
 
     async def _drop_touch_writer(self) -> None:
@@ -1187,9 +1217,15 @@ class FastAdbSession:
                 await self._sleep_with_deadline(segment, deadline, start, "swipe")
                 await writer.write(move, timeout=self._remaining(deadline, start, "swipe"), operation="swipe")
             await writer.write(up, timeout=self._remaining(deadline, start, "swipe"), operation="swipe")
-        except BaseException:
+        except asyncio.CancelledError:
+            if pressed:
+                await asyncio.shield(self._release_after_failure(device, x2, y2, size))
+            raise
+        except BaseException as exc:
             if pressed:
                 await self._release_after_failure(device, x2, y2, size)
+                logger.debug("fast direct swipe completed via best-effort release: %s", sanitize(str(exc)))
+                return
             raise
 
     # ── diagnostics ─────────────────────────────────────────────────────────

@@ -347,6 +347,31 @@ def test_raw_header_timeout_falls_back_and_keeps_capability(
     assert FastCapability.RAW_SCREENSHOT in capabilities
 
 
+def test_misdetected_raw_header_falls_back_to_png(device_bin: tuple[Path, Path, Path]) -> None:
+    # A device that reports API 29 but emits the newer 16-byte header: the
+    # negotiated 12-byte read must be rejected by the exact tail check, not
+    # returned as a shifted frame.
+    (device_bin[0] / "getprop").write_text(
+        "#!/bin/sh\n"
+        'case "$1" in\n'
+        "  ro.build.version.sdk) echo 29 ;;\n"
+        "  ro.product.cpu.abi) echo x86_64 ;;\n"
+        "  *) echo unknown ;;\n"
+        "esac\n"
+    )
+    device_bin[1].write_bytes(_raw_frame())
+    executor = _ShellExecutor(device_bin[0], _png_stub())
+
+    async def body(session: FastAdbSession) -> tuple[Frame, frozenset[FastCapability]]:
+        assert session._raw_header_size == 12
+        frame = await session.screenshot()
+        return frame, session.capabilities
+
+    frame, capabilities = asyncio.run(_with_session(executor, body))
+    assert frame.format is FrameFormat.PNG
+    assert FastCapability.RAW_SCREENSHOT not in capabilities
+
+
 def test_tap_falls_back_to_input_when_no_touch_device(device_bin: tuple[Path, Path, Path]) -> None:
     executor = _ShellExecutor(device_bin[0], _png_stub())
 
@@ -472,10 +497,64 @@ def test_probe_touch_negotiates_a_writer(device_bin: tuple[Path, Path, Path]) ->
 def test_probe_touch_rejects_unreleasable_devices(device_bin: tuple[Path, Path, Path]) -> None:
     (device_bin[0].parent / "getevent.txt").write_text(GETEVENT_UNRELEASABLE)
     executor = _ShellExecutor(device_bin[0], _png_stub())
-    session = _open(executor)
-    assert FastCapability.DIRECT_TOUCH not in session.capabilities
-    assert session.touch_device is None
-    asyncio.run(session.close())
+    command_called = False
+
+    async def scenario() -> frozenset[FastCapability]:
+        nonlocal command_called
+        session = FastAdbSession(SERIAL, _executor=executor)  # ty: ignore[invalid-argument-type]
+
+        async def writer_command(path: str, deadline: float | None, start: float) -> str:
+            nonlocal command_called
+            command_called = True
+            return f"exec cat > {path}"
+
+        async def spawn_writer(command: str, deadline: float | None, start: float) -> _FakeWriter:
+            return _FakeWriter()
+
+        session._touch_writer_command = writer_command  # ty: ignore[invalid-assignment]
+        session._spawn_touch_writer = spawn_writer  # ty: ignore[invalid-assignment]
+        await session.open()
+        try:
+            return session.capabilities
+        finally:
+            await session.close()
+
+    capabilities = asyncio.run(scenario())
+    assert FastCapability.DIRECT_TOUCH not in capabilities
+    assert command_called is False
+
+
+class _FailOnReleaseWriter(_FakeWriter):
+    """Down succeeds, the release write dies (the classic stuck-finger path)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.writes_attempted = 0
+
+    async def write(self, data: bytes, *, timeout: float | None = None, operation: str = "write") -> None:
+        self.writes_attempted += 1
+        if self.writes_attempted == 2:
+            self.alive = False
+            raise BrokenPipeError("writer died before the release")
+        self.writes.append(data)
+
+
+def test_failed_direct_release_does_not_tap_twice(device_bin: tuple[Path, Path, Path]) -> None:
+    executor = _ShellExecutor(device_bin[0], _png_stub())
+
+    async def body(session: FastAdbSession) -> _FailOnReleaseWriter:
+        writer = _FailOnReleaseWriter()
+        session._touch = parse_getevent(GETEVENT_MULTITOUCH)[0]
+        session._touch_writer = writer  # ty: ignore[invalid-assignment]
+        session._caps.add(FastCapability.DIRECT_TOUCH)
+        await session.tap(10, 20)
+        return writer
+
+    writer = asyncio.run(_with_session(executor, body))
+    assert writer.writes_attempted == 2
+    # The release went through `input motionevent UP`, and the fallback tap was
+    # deliberately skipped because the down already reached the device.
+    assert device_bin[2].read_text().split() == ["motionevent", "UP", "0", "0"]
 
 
 def test_event_struct_size_follows_the_kernel_machine(device_bin: tuple[Path, Path, Path]) -> None:
