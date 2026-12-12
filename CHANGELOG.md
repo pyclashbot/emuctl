@@ -19,6 +19,10 @@ Before 1.0, a minor release may contain breaking changes; those are called out b
   `input tap`/`input swipe` fallback, negotiated `RAW_SCREENSHOT`/`DIRECT_TOUCH`
   capabilities, and shell reconnect. It is additive: `AdbController`'s
   `screenshot()`/`click()` contract is unchanged.
+- `resolve_vendor_adb()` (+ `AdbTransport`): on Windows, resolve a serial on
+  MEmu's 21503 or BlueStacks' 5041 port to that vendor's bundled adb
+  client/server, with explicit path/port values winning. `FastAdbSession` uses
+  it automatically; serial parsing is stdlib `urllib.parse`.
 
 ## [0.1.0] - 2026-11-23
 
