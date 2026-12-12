@@ -19,7 +19,7 @@ import pytest
 
 from emuctl._proc import InteractiveProcess, ProcessResult
 from emuctl._sync import FastAdbSessionSync
-from emuctl.errors import ControllerClosedError, InvalidArgumentError
+from emuctl.errors import ControllerClosedError, DeviceStateError, InvalidArgumentError
 from emuctl.fast import (
     FastAdbSession,
     FastCapability,
@@ -554,6 +554,60 @@ def test_failed_direct_release_does_not_tap_twice(device_bin: tuple[Path, Path, 
     assert writer.writes_attempted == 2
     # The release went through `input motionevent UP`, and the fallback tap was
     # deliberately skipped because the down already reached the device.
+    assert device_bin[2].read_text().split() == ["motionevent", "UP", "0", "0"]
+
+
+class _InterruptOnReleaseWriter(_FakeWriter):
+    """Down succeeds, then the release raises KeyboardInterrupt mid-gesture."""
+
+    async def write(self, data: bytes, *, timeout: float | None = None, operation: str = "write") -> None:
+        if len(self.writes) == 1:
+            self.alive = False
+            raise KeyboardInterrupt
+        self.writes.append(data)
+
+
+def test_failed_release_after_the_writer_died_drops_the_writer_and_raises(
+    device_bin: tuple[Path, Path, Path],
+) -> None:
+    executor = _ShellExecutor(device_bin[0], _png_stub())
+
+    async def body(session: FastAdbSession) -> tuple[_FailOnReleaseWriter, bool]:
+        writer = _FailOnReleaseWriter()
+        session._touch = parse_getevent(GETEVENT_MULTITOUCH)[0]
+        session._touch_writer = writer  # ty: ignore[invalid-assignment]
+        session._caps.add(FastCapability.DIRECT_TOUCH)
+
+        async def broken_run(*args: object, **kwargs: object) -> tuple[str, int]:
+            raise OSError("shell died before the fallback release")
+
+        session._run = broken_run  # ty: ignore[invalid-assignment]
+        with pytest.raises(DeviceStateError) as excinfo:
+            await session.tap(10, 20)
+        assert excinfo.value.state == "disconnected"
+        assert excinfo.value.serial == SERIAL
+        return writer, session._touch_writer is None and FastCapability.DIRECT_TOUCH not in session._caps
+
+    writer, cleaned = asyncio.run(_with_session(executor, body))
+    assert writer.closed
+    assert cleaned
+    # A tap that failed to release must never fall through to `input tap`.
+    assert not device_bin[2].exists() or "tap" not in device_bin[2].read_text()
+
+
+def test_direct_tap_does_not_swallow_keyboard_interrupt(device_bin: tuple[Path, Path, Path]) -> None:
+    executor = _ShellExecutor(device_bin[0], _png_stub())
+
+    async def body(session: FastAdbSession) -> None:
+        writer = _InterruptOnReleaseWriter()
+        session._touch = parse_getevent(GETEVENT_MULTITOUCH)[0]
+        session._touch_writer = writer  # ty: ignore[invalid-assignment]
+        session._caps.add(FastCapability.DIRECT_TOUCH)
+        with pytest.raises(KeyboardInterrupt):
+            await session.tap(10, 20)
+
+    asyncio.run(_with_session(executor, body))
+    # The finger is still lifted on the way out, and no second tap is injected.
     assert device_bin[2].read_text().split() == ["motionevent", "UP", "0", "0"]
 
 
