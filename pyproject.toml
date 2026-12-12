@@ -52,7 +52,7 @@ containers = ["emuctl"]
 layers = [
   "backends",
   # `:` = one non-independent core tier (timing→errors→waits…); `|` would forbid intra-core imports.
-  "config : log : png : port : errors : timing : waits : _proc : _serials : _identification : _sync : _discovery : _platforms : _adb : fast",
+  "config : log : png : port : errors : timing : waits : _proc : _serials : _identification : _sync : _discovery : _platforms : _adb : _vendor_adb : fast",
 ]
 exhaustive = true
 # CONTRACT §3/§6 sanctioned seam: connect()/discover() live in core _discovery but

@@ -15,9 +15,10 @@ Capabilities are negotiated at `open()` and never assumed:
   and the shell (or `su`) can write it. Falls back to `input tap`/`input swipe`.
 
 The session holds no global state and never issues server-wide verbs such as
-`kill-server`. Pass the emulator's own `adb` binary and server port when one is
-bundled (`adb_path=`, `adb_server_port=`) so a second server is never started:
-MEmu ships `adb.exe` on 21503, BlueStacks 5 ships `HD-Adb.exe` on 5041.
+`kill-server`. On Windows, a serial on a known vendor's port resolves that
+vendor's bundled client/server automatically (MEmu ships `adb.exe` on 21503,
+BlueStacks 5 ships `HD-Adb.exe` on 5041), so a second server is never started.
+Explicit `adb_path=`/`adb_server_port=` values always win.
 """
 
 from __future__ import annotations
@@ -36,6 +37,7 @@ from typing import TYPE_CHECKING, Any, Final
 from emuctl._adb import _server_host_args
 from emuctl._proc import InteractiveProcess, ProcessExecutor
 from emuctl._serials import validate_serial
+from emuctl._vendor_adb import resolve_vendor_adb
 from emuctl.errors import (
     ControllerClosedError,
     DeviceStateError,
@@ -530,9 +532,10 @@ class FastAdbSession:
         if isinstance(hold_ms, bool) or not isinstance(hold_ms, int) or not 0 <= hold_ms <= 2000:
             raise InvalidArgumentError(parameter="hold_ms", constraint="must be an int 0..2000")
 
+        transport = resolve_vendor_adb(serial, path=adb_path, server_port=adb_server_port)
         self.serial = serial
-        self._adb_path = adb_path if adb_path else "adb"
-        self._adb_server_port = adb_server_port
+        self._adb_path = transport.path if transport.path else "adb"
+        self._adb_server_port = transport.server_port
         self._adb_host = adb_host
         self._prefer_raw = bool(prefer_raw_screenshot)
         self._prefer_touch = bool(prefer_direct_touch)

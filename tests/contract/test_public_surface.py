@@ -94,6 +94,8 @@ EXPECTED_EXPORTS: frozenset[str] = frozenset(
         "DisplayState",
         "AsyncEmulatorController",
         "AdbController",
+        "AdbTransport",
+        "resolve_vendor_adb",
         # Config models + precedence + gate (§4).
         "DisplayConfig",
         "AdbConfig",
