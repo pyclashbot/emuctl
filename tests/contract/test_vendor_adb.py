@@ -1,4 +1,10 @@
-"""Contract tests for stdlib-only vendor adb resolution (no adb, no hardware)."""
+"""Contract tests for stdlib-only vendor adb resolution (no adb, no hardware).
+
+The resolver maps a *device* serial to a vendor's bundled client binary. It
+must never turn the device port into an adb server port (`-P`): MEmu's 21503 is
+the guest adbd port, and BlueStacks 5's serials are not 5041. These tests run on
+every host by monkeypatching the platform probe.
+"""
 
 from __future__ import annotations
 
@@ -8,7 +14,7 @@ import pytest
 
 from emuctl import AdbTransport, Platform, resolve_vendor_adb
 from emuctl import _vendor_adb as vendor_module
-from emuctl.errors import InvalidSerialError
+from emuctl.errors import InvalidArgumentError, InvalidSerialError
 from emuctl.fast import FastAdbSession
 
 
@@ -28,55 +34,96 @@ def _vendor_binary(
     binary.parent.mkdir(parents=True)
     binary.write_text("", encoding="utf-8")
     monkeypatch.setenv(env_var, str(root))
-    monkeypatch.delenv("ProgramFiles(x86)", raising=False)
+    monkeypatch.delenv("ProgramFiles" if env_var != "ProgramFiles" else "ProgramFiles(x86)", raising=False)
     return binary
 
 
-@pytest.mark.parametrize(
-    ("serial", "env_var", "relative", "server_port"),
-    [
-        ("127.0.0.1:21503", "ProgramFiles", ("Microvirt", "MEmu", "adb.exe"), 21503),
-        ("127.0.0.1:5041", "ProgramFiles", ("BlueStacks_nxt", "HD-Adb.exe"), 5041),
-    ],
-)
-def test_known_vendor_serial_pins_binary_and_server_port(
-    windows: None,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    serial: str,
-    env_var: str,
-    relative: tuple[str, ...],
-    server_port: int,
-) -> None:
-    binary = _vendor_binary(tmp_path, monkeypatch, env_var, relative)
-
-    assert resolve_vendor_adb(serial) == AdbTransport(str(binary), server_port)
+def _memu_binary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    return _vendor_binary(tmp_path, monkeypatch, "ProgramFiles", ("Microvirt", "MEmu", "adb.exe"))
 
 
-def test_missing_binary_still_pins_the_vendor_server_port(
-    windows: None,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
+def _no_installed_vendor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ProgramFiles", str(tmp_path / "empty"))
     monkeypatch.delenv("ProgramFiles(x86)", raising=False)
 
-    assert resolve_vendor_adb("127.0.0.1:21503") == AdbTransport(None, 21503)
 
-
-def test_explicit_values_win_independently(
-    windows: None,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+@pytest.mark.parametrize("serial", ["127.0.0.1:21503", "127.0.0.1:21513", "localhost:21523"])
+def test_memu_serial_resolves_the_client_without_a_server_port(
+    windows: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, serial: str
 ) -> None:
-    monkeypatch.setenv("ProgramFiles", str(tmp_path / "empty"))
-    monkeypatch.delenv("ProgramFiles(x86)", raising=False)
+    binary = _memu_binary(tmp_path, monkeypatch)
 
-    assert resolve_vendor_adb("127.0.0.1:21503", path="/custom/adb") == AdbTransport("/custom/adb", 21503)
+    transport = resolve_vendor_adb(serial)
+
+    assert transport == AdbTransport(str(binary), None)
+
+
+@pytest.mark.parametrize("serial", ["127.0.0.1:21503", "127.0.0.1:21513"])
+def test_fast_session_never_pins_the_device_port(
+    windows: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, serial: str
+) -> None:
+    binary = _memu_binary(tmp_path, monkeypatch)
+
+    prefix = FastAdbSession(serial).adb_prefix
+
+    assert prefix[0] == str(binary)
+    assert "-P" not in prefix
+
+
+def test_missing_binary_still_returns_no_server_port(
+    windows: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _no_installed_vendor(tmp_path, monkeypatch)
+
+    assert resolve_vendor_adb("127.0.0.1:21503") == AdbTransport(None, None)
+
+
+def test_explicit_path_wins_over_installed_vendor_binary(
+    windows: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _memu_binary(tmp_path, monkeypatch)
+
+    assert resolve_vendor_adb("127.0.0.1:21503", path="/custom/adb") == AdbTransport("/custom/adb", None)
+
+
+def test_explicit_server_port_does_not_pull_vendor_binary(
+    windows: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _memu_binary(tmp_path, monkeypatch)
+
     assert resolve_vendor_adb("127.0.0.1:21503", server_port=5037) == AdbTransport(None, 5037)
     assert resolve_vendor_adb("127.0.0.1:21503", path="/custom/adb", server_port=5037) == AdbTransport(
         "/custom/adb", 5037
     )
+
+    prefix = FastAdbSession("127.0.0.1:21503", adb_server_port=5037).adb_prefix
+    assert prefix[:3] == ("adb", "-P", "5037")
+
+
+def test_bluestacks_instance_serial_is_not_keyed_on_its_server_port(
+    windows: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _vendor_binary(tmp_path, monkeypatch, "ProgramFiles", ("BlueStacks_nxt", "HD-Adb.exe"))
+
+    # 127.0.0.1:5555 is a BlueStacks serial; 5041 is its server port, never a serial.
+    assert resolve_vendor_adb("127.0.0.1:5555") == AdbTransport(None, None)
+    assert resolve_vendor_adb("127.0.0.1:5041") == AdbTransport(None, None)
+
+
+@pytest.mark.parametrize("serial", ["192.168.1.50:21503", "10.0.0.5:5041", ":21503"])
+def test_non_loopback_serial_is_not_hijacked(
+    windows: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, serial: str
+) -> None:
+    _memu_binary(tmp_path, monkeypatch)
+
+    assert resolve_vendor_adb(serial) == AdbTransport(None, None)
+
+
+def test_programfiles_x86_fallback(windows: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("ProgramFiles", raising=False)
+    binary = _vendor_binary(tmp_path, monkeypatch, "ProgramFiles(x86)", ("Microvirt", "MEmu", "adb.exe"))
+
+    assert resolve_vendor_adb("127.0.0.1:21503") == AdbTransport(str(binary), None)
 
 
 @pytest.mark.parametrize("serial", ["emulator-5554", "127.0.0.1:5582", "localhost:5555"])
@@ -100,15 +147,13 @@ def test_serial_is_validated() -> None:
         resolve_vendor_adb("not a serial")
 
 
-def test_fast_session_uses_the_resolved_transport(
-    windows: None,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    binary = _vendor_binary(tmp_path, monkeypatch, "ProgramFiles", ("Microvirt", "MEmu", "adb.exe"))
+@pytest.mark.parametrize("server_port", [0, -1, 65536, True, "5037", 5037.0])
+def test_invalid_server_port_rejected(server_port: object) -> None:
+    with pytest.raises(InvalidArgumentError):
+        resolve_vendor_adb("127.0.0.1:21503", server_port=server_port)  # ty: ignore[invalid-argument-type]
 
-    session = FastAdbSession("127.0.0.1:21503")
 
-    prefix = session.adb_prefix
-    assert prefix[0] == str(binary)
-    assert prefix[prefix.index("-P") : prefix.index("-P") + 2] == ("-P", "21503")
+@pytest.mark.parametrize("path", ["", "   ", 7])
+def test_invalid_path_rejected(path: object) -> None:
+    with pytest.raises(InvalidArgumentError):
+        resolve_vendor_adb("127.0.0.1:21503", path=path)  # ty: ignore[invalid-argument-type]

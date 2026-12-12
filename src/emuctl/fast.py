@@ -1060,8 +1060,12 @@ class FastAdbSession:
             )
         await asyncio.sleep(min(seconds, left))
 
-    async def _release_after_failure(self, device: TouchDevice, x: int, y: int, size: tuple[int, int]) -> None:
-        """Best-effort finger lift after a direct-touch write failed mid-gesture."""
+    async def _release_after_failure(self, device: TouchDevice, x: int, y: int, size: tuple[int, int]) -> bool:
+        """Best-effort finger lift after a direct-touch write failed mid-gesture.
+
+        Returns ``True`` when a release reached the device. A ``False`` means a
+        finger may still be down; callers must surface that, never report success.
+        """
         writer = self._touch_writer
         if writer is not None and writer.alive:
             try:
@@ -1075,7 +1079,7 @@ class FastAdbSession:
                     bits=self._bits,
                 )
                 await writer.write(up, timeout=2.0, operation="tap")
-                return
+                return True
             except Exception as exc:
                 logger.debug("fast direct release via event writer failed: %s", sanitize(str(exc)))
         try:
@@ -1088,6 +1092,8 @@ class FastAdbSession:
             )
         except Exception:
             logger.debug("fast pointer release failed serial=%s", sanitize(self.serial))
+            return False
+        return True
 
     async def _direct_tap(self, x: int, y: int, deadline: float | None, start: float) -> None:
         writer = self._touch_writer
@@ -1115,14 +1121,24 @@ class FastAdbSession:
             if pressed:
                 await asyncio.shield(self._release_after_failure(device, x, y, size))
             raise
-        except BaseException as exc:
+        except (KeyboardInterrupt, SystemExit):
             if pressed:
-                # The down reached the device and the release completes the tap;
-                # retrying through `input tap` would inject a second one.
-                await self._release_after_failure(device, x, y, size)
+                await asyncio.shield(self._release_after_failure(device, x, y, size))
+            raise
+        except Exception as exc:
+            if not pressed:
+                raise
+            # The release completes the tap; retrying through `input tap` would
+            # inject a second one. If the release also failed the finger may still
+            # be down, so the session is dead and the caller must see it.
+            try:
+                released = await self._release_after_failure(device, x, y, size)
+            finally:
+                await self._drop_touch_writer()
+            if released:
                 logger.debug("fast direct tap completed via best-effort release: %s", sanitize(str(exc)))
                 return
-            raise
+            raise DeviceStateError(serial=self.serial, state="disconnected") from exc
 
     async def _drop_touch_writer(self) -> None:
         if self._touch_writer is not None:
@@ -1224,12 +1240,21 @@ class FastAdbSession:
             if pressed:
                 await asyncio.shield(self._release_after_failure(device, x2, y2, size))
             raise
-        except BaseException as exc:
+        except (KeyboardInterrupt, SystemExit):
             if pressed:
-                await self._release_after_failure(device, x2, y2, size)
+                await asyncio.shield(self._release_after_failure(device, x2, y2, size))
+            raise
+        except Exception as exc:
+            if not pressed:
+                raise
+            try:
+                released = await self._release_after_failure(device, x2, y2, size)
+            finally:
+                await self._drop_touch_writer()
+            if released:
                 logger.debug("fast direct swipe completed via best-effort release: %s", sanitize(str(exc)))
                 return
-            raise
+            raise DeviceStateError(serial=self.serial, state="disconnected") from exc
 
     # ── diagnostics ─────────────────────────────────────────────────────────
 
