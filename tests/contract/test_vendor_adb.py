@@ -21,6 +21,8 @@ from emuctl.fast import FastAdbSession
 @pytest.fixture
 def windows(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(vendor_module, "current_platform", lambda: Platform.WINDOWS)
+    # Direct sessions now honour ADB_SERVER_PORT; keep the host env out of tests.
+    monkeypatch.delenv("ADB_SERVER_PORT", raising=False)
 
 
 def _vendor_binary(
@@ -117,6 +119,24 @@ def test_non_loopback_serial_is_not_hijacked(
     _memu_binary(tmp_path, monkeypatch)
 
     assert resolve_vendor_adb(serial) == AdbTransport(None, None)
+
+
+@pytest.mark.parametrize("serial", ["127.0.0.1:50003", "127.0.0.1:22503", "localhost:65533"])
+def test_memu_serial_window_does_not_hijack_ephemeral_ports(
+    windows: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, serial: str
+) -> None:
+    _memu_binary(tmp_path, monkeypatch)
+
+    # These ports fit 21503 + 10*i but are outside the plausible instance window.
+    assert resolve_vendor_adb(serial) == AdbTransport(None, None)
+
+
+def test_memu_serial_window_includes_the_last_plausible_instance(
+    windows: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    binary = _memu_binary(tmp_path, monkeypatch)
+
+    assert resolve_vendor_adb("127.0.0.1:22493") == AdbTransport(str(binary), None)
 
 
 def test_programfiles_x86_fallback(windows: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
