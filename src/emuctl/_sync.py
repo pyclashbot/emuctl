@@ -21,6 +21,7 @@ from emuctl.errors import (
     InvalidArgumentError,
     SyncCallInsideEventLoopError,
 )
+from emuctl.fast import FastAdbSession, FastCapability, Frame, TouchDevice
 from emuctl.log import sanitize
 from emuctl.port import AsyncEmulatorController, DisplayState
 from emuctl.timing import (
@@ -46,7 +47,7 @@ if TYPE_CHECKING:
     from emuctl.config.model import CreateSpec, EmuctlConfig
     from emuctl.port import CapabilityFlag, ProbeResult, ReadyCheck
 
-__all__ = ["EmulatorController", "PORTAL_THREAD_NAME", "connect_sync"]
+__all__ = ["EmulatorController", "FastAdbSessionSync", "PORTAL_THREAD_NAME", "connect_sync"]
 
 logger = logging.getLogger(__name__)
 
@@ -332,3 +333,163 @@ def connect_sync(target: InstanceRef | str, *, config: EmuctlConfig | None = Non
     controller = adapter_cls(ref, config=cfg)
     logger.debug("connect_sync bound backend=%s", sanitize(ref.backend.value))
     return EmulatorController(controller)
+
+
+class FastAdbSessionSync:
+    """Sync bridge for `FastAdbSession` (one portal thread, same typed errors).
+
+    Construction is cheap; `open()` negotiates capabilities. Every operation
+    delegates through the portal, so the persistent shell and its streams stay
+    bound to one loop for the session's lifetime. `close()` is idempotent.
+    """
+
+    def __init__(self, serial: str, **kwargs: Any) -> None:
+        self._session = FastAdbSession(serial, **kwargs)
+        self._portal_cm: AbstractContextManager[BlockingPortal] | None = None
+        self._portal: BlockingPortal | None = None
+        self._closed = False
+        self._portal_lock = threading.Lock()
+        self._close_lock = threading.Lock()
+
+    def __del__(self) -> None: ...
+
+    def _ensure_portal(self) -> BlockingPortal:
+        if self._closed:
+            raise ControllerClosedError()
+        portal = self._portal
+        if portal is not None:
+            return portal
+        with self._portal_lock:
+            portal = self._portal
+            if portal is not None:
+                return portal
+            if self._closed:
+                raise ControllerClosedError()
+            self._portal_cm = start_blocking_portal(backend="asyncio", name=PORTAL_THREAD_NAME)
+            self._portal = portal = self._portal_cm.__enter__()
+            return portal
+
+    def _call(self, op: str, /, *args: Any, **kwargs: Any) -> Any:
+        if self._closed:
+            raise ControllerClosedError()
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            raise SyncCallInsideEventLoopError(
+                detail=f"sync op {op}() cannot run inside an event loop — "
+                f"use `await FastAdbSession(...).{op}(...)` instead"
+            )
+        portal = self._ensure_portal()
+        try:
+            return portal.call(self._call_on_loop, op, args, kwargs)
+        except BaseException as exc:
+            if isinstance(exc, KeyboardInterrupt):
+                raise
+            if self._closed and isinstance(exc, (CancelledError, RuntimeError)):
+                raise ControllerClosedError() from exc
+            raise
+
+    async def _call_on_loop(self, op: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        call = getattr(self._session, op)
+        return await call(*args, **kwargs)
+
+    @property
+    def aio(self) -> FastAdbSession:
+        return self._session
+
+    @property
+    def capabilities(self) -> frozenset[FastCapability]:
+        return self._session.capabilities
+
+    def has(self, capability: FastCapability) -> bool:
+        return self._session.has(capability)
+
+    @property
+    def screen_size(self) -> tuple[int, int] | None:
+        return self._session.screen_size
+
+    @property
+    def adb_prefix(self) -> tuple[str, ...]:
+        return self._session.adb_prefix
+
+    @property
+    def touch_device(self) -> TouchDevice | None:
+        return self._session.touch_device
+
+    @property
+    def sdk(self) -> int | None:
+        return self._session.sdk
+
+    @property
+    def shell_pid(self) -> int | None:
+        return self._session.shell_pid
+
+    def open(self, *, timeout: TimeoutParam = DEFAULT) -> None:
+        _check_timeout(timeout, QUERY_TIMEOUT, "open")
+        return self._call("open", timeout=timeout)
+
+    def screenshot(self, *, timeout: TimeoutParam = DEFAULT) -> Frame:
+        _check_timeout(timeout, SNAPSHOT_TIMEOUT, "screenshot")
+        return self._call("screenshot", timeout=timeout)
+
+    def tap(self, x: int, y: int, *, timeout: TimeoutParam = DEFAULT) -> None:
+        _check_timeout(timeout, INTERACTION_TIMEOUT, "tap")
+        return self._call("tap", x, y, timeout=timeout)
+
+    def swipe(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        *,
+        duration_ms: int = 300,
+        timeout: TimeoutParam = DEFAULT,
+    ) -> None:
+        _check_timeout(timeout, INTERACTION_TIMEOUT, "swipe")
+        return self._call("swipe", x1, y1, x2, y2, duration_ms=duration_ms, timeout=timeout)
+
+    def close(self) -> None:
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+            with self._portal_lock:
+                cm = self._portal_cm
+                portal = self._portal
+                self._portal = None
+                self._portal_cm = None
+        if cm is None or portal is None:
+            if self._session.shell_pid is not None:
+                anyio.run(self._session.close)
+            return
+        portal.start_task_soon(self._drain_close)
+        with contextlib.suppress(RuntimeError, CancelledError):
+            portal.call(portal.stop, True)
+        self._exit_portal_cm(cm)
+        logger.debug("fast session facade closed")
+
+    async def _drain_close(self) -> None:
+        with CancelScope(shield=True):
+            await self._session.close()
+
+    @staticmethod
+    def _exit_portal_cm(cm: AbstractContextManager[BlockingPortal]) -> None:
+        try:
+            cm.__exit__(None, None, None)
+        except RuntimeError:
+            logger.debug("portal CM exit dismissed a teardown shape")
+
+    def __enter__(self) -> FastAdbSessionSync:
+        self.open()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: Any,
+    ) -> None:
+        self.close()
