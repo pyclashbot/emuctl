@@ -15,10 +15,11 @@ Capabilities are negotiated at `open()` and never assumed:
   and the shell (or `su`) can write it. Falls back to `input tap`/`input swipe`.
 
 The session holds no global state and never issues server-wide verbs such as
-`kill-server`. On Windows, a serial on a known vendor's port resolves that
-vendor's bundled client/server automatically (MEmu ships `adb.exe` on 21503,
-BlueStacks 5 ships `HD-Adb.exe` on 5041), so a second server is never started.
-Explicit `adb_path=`/`adb_server_port=` values always win.
+`kill-server`. On Windows, a loopback MEmu serial resolves MEmu's bundled adb
+*client*; the adb *server* port always comes from the caller (`adb_server_port=`
+or `ADB_SERVER_PORT`) and is never derived from a device serial. BlueStacks'
+private server port is supplied explicitly the same way. Explicit
+`adb_path=`/`adb_server_port=` values always win.
 """
 
 from __future__ import annotations
@@ -79,6 +80,7 @@ _NONCE: Final[str] = "emuctl"
 _MAX_DIMENSION: Final[int] = 16384
 _MAX_FRAME_BYTES: Final[int] = 256 * 1024 * 1024
 _DEFAULT_HOLD_MS: Final[int] = 30
+_RELEASE_CAP_S: Final[float] = 2.0
 _RAW_PROBE_TIMEOUT_S: Final[float] = 5.0
 _RAW_HEADER_TIMEOUT_S: Final[float] = 3.0
 _TOUCH_DEVICE_RE: Final[re.Pattern[str]] = re.compile(r"/dev/input/event\d+")
@@ -493,6 +495,28 @@ def _require_coord(name: str, value: object) -> int:
     return value
 
 
+def _server_port_from_env(env: Mapping[str, str] | None) -> int | None:
+    """Effective `ADB_SERVER_PORT` for a direct session, matching adb's own lookup.
+
+    A caller-supplied ``env`` overlay wins; otherwise the process environment is
+    read, because the child inherits it when the overlay omits the variable.
+    """
+    raw = env.get("ADB_SERVER_PORT") if env is not None else None
+    if raw is None:
+        raw = os.environ.get("ADB_SERVER_PORT")
+    if raw is None or not raw.strip():
+        return None
+    try:
+        port = int(raw.strip())
+    except ValueError as exc:
+        raise InvalidArgumentError(
+            parameter="ADB_SERVER_PORT", constraint="must be an integer in 1..65535"
+        ) from exc
+    if not 1 <= port <= 65535:
+        raise InvalidArgumentError(parameter="ADB_SERVER_PORT", constraint="must be an integer in 1..65535")
+    return port
+
+
 class FastAdbSession:
     """One persistent adb shell per device, with raw capture and direct touch.
 
@@ -527,6 +551,8 @@ class FastAdbSession:
                 raise InvalidArgumentError(parameter="adb_server_port", constraint="must be in 1..65535")
         if not isinstance(adb_host, str) or not adb_host:
             raise InvalidArgumentError(parameter="adb_host", constraint="must be a non-empty host string")
+        if adb_server_port is None:
+            adb_server_port = _server_port_from_env(env)
         if touch_device is not None and _TOUCH_DEVICE_RE.fullmatch(touch_device) is None:
             raise InvalidArgumentError(parameter="touch_device", constraint="must be /dev/input/eventN")
         if isinstance(hold_ms, bool) or not isinstance(hold_ms, int) or not 0 <= hold_ms <= 2000:
@@ -1060,12 +1086,28 @@ class FastAdbSession:
             )
         await asyncio.sleep(min(seconds, left))
 
-    async def _release_after_failure(self, device: TouchDevice, x: int, y: int, size: tuple[int, int]) -> bool:
+    async def _release_after_failure(
+        self,
+        device: TouchDevice,
+        x: int,
+        y: int,
+        size: tuple[int, int],
+        *,
+        cap: float | None = None,
+    ) -> bool:
         """Best-effort finger lift after a direct-touch write failed mid-gesture.
 
-        Returns ``True`` when a release reached the device. A ``False`` means a
-        finger may still be down; callers must surface that, never report success.
+        Bounded by ``cap``: the release never spawns a shell or a touch writer,
+        so a channel that died alongside the gesture cannot turn this into an
+        unbounded wait, and a fresh writer here would be dropped by the caller
+        anyway. Returns ``True`` only when the device acknowledged the lift; a
+        ``False`` means a finger may still be down and callers must surface
+        that, never report success.
         """
+        if cap is None:
+            cap = _RELEASE_CAP_S
+        start = time.monotonic()
+        deadline = start + cap
         writer = self._touch_writer
         if writer is not None and writer.alive:
             try:
@@ -1078,20 +1120,40 @@ class FastAdbSession:
                     tracking_id=self._tracking_id,
                     bits=self._bits,
                 )
-                await writer.write(up, timeout=2.0, operation="tap")
+                await writer.write(up, timeout=self._remaining(deadline, start, "tap"), operation="tap")
                 return True
             except Exception as exc:
                 logger.debug("fast direct release via event writer failed: %s", sanitize(str(exc)))
+        # The remaining release path is a plain `input` command over the shell
+        # we already have. A dead shell cannot be repaired here: reopening it
+        # (and its writer) during failure handling is how taps hung forever.
+        shell = self._shell
+        if shell is None or not shell.alive:
+            return False
         try:
-            await self._run(
+            _, rc = await self._raw_command(
                 "input motionevent UP 0 0",
-                deadline=None,
-                start=time.monotonic(),
+                timeout=self._remaining(deadline, start, "tap"),
                 operation="tap",
-                cap=2.0,
             )
-        except Exception:
-            logger.debug("fast pointer release failed serial=%s", sanitize(self.serial))
+        except OperationTimeoutError:
+            # The framed response is still in the pipe. Detach the wedged shell
+            # instead of waiting for its reap: the next operation reconnects,
+            # and the release stays bounded by its cap. The executor still owns
+            # the process, so session close reaps it.
+            await asyncio.shield(self._drop_touch_writer())
+            self._shell = None
+            logger.debug("fast pointer release timed out serial=%s", sanitize(self.serial))
+            return False
+        except (EOFError, OSError):
+            await asyncio.shield(self._close_handles())
+            logger.debug("fast pointer release channel died serial=%s", sanitize(self.serial))
+            return False
+        except Exception as exc:
+            logger.debug("fast pointer release failed serial=%s: %s", sanitize(self.serial), sanitize(str(exc)))
+            return False
+        if rc != 0:
+            logger.debug("fast pointer release rejected serial=%s rc=%d", sanitize(self.serial), rc)
             return False
         return True
 
@@ -1112,11 +1174,13 @@ class FastAdbSession:
             bits=self._bits,
         )
         pressed = False
+        completed = False
         try:
             await writer.write(down, timeout=self._remaining(deadline, start, "tap"), operation="tap")
             pressed = True
             await self._sleep_with_deadline(self._hold_ms / 1000, deadline, start, "tap")
             await writer.write(up, timeout=self._remaining(deadline, start, "tap"), operation="tap")
+            completed = True
         except asyncio.CancelledError:
             if pressed:
                 await asyncio.shield(self._release_after_failure(device, x, y, size))
@@ -1131,14 +1195,16 @@ class FastAdbSession:
             # The release completes the tap; retrying through `input tap` would
             # inject a second one. If the release also failed the finger may still
             # be down, so the session is dead and the caller must see it.
-            try:
-                released = await self._release_after_failure(device, x, y, size)
-            finally:
-                await self._drop_touch_writer()
+            released = await self._release_after_failure(device, x, y, size)
             if released:
                 logger.debug("fast direct tap completed via best-effort release: %s", sanitize(str(exc)))
                 return
             raise DeviceStateError(serial=self.serial, state="disconnected") from exc
+        finally:
+            # Never leave a dead or half-used writer (and DIRECT_TOUCH) attached
+            # to a session that will be reused, including on cancellation.
+            if not completed or not writer.alive:
+                await asyncio.shield(self._drop_touch_writer())
 
     async def _drop_touch_writer(self) -> None:
         if self._touch_writer is not None:
@@ -1227,6 +1293,7 @@ class FastAdbSession:
             bits=self._bits,
         )
         pressed = False
+        completed = False
         try:
             await writer.write(down, timeout=self._remaining(deadline, start, "swipe"), operation="swipe")
             pressed = True
@@ -1236,6 +1303,7 @@ class FastAdbSession:
                 await self._sleep_with_deadline(segment, deadline, start, "swipe")
                 await writer.write(move, timeout=self._remaining(deadline, start, "swipe"), operation="swipe")
             await writer.write(up, timeout=self._remaining(deadline, start, "swipe"), operation="swipe")
+            completed = True
         except asyncio.CancelledError:
             if pressed:
                 await asyncio.shield(self._release_after_failure(device, x2, y2, size))
@@ -1247,14 +1315,14 @@ class FastAdbSession:
         except Exception as exc:
             if not pressed:
                 raise
-            try:
-                released = await self._release_after_failure(device, x2, y2, size)
-            finally:
-                await self._drop_touch_writer()
+            released = await self._release_after_failure(device, x2, y2, size)
             if released:
                 logger.debug("fast direct swipe completed via best-effort release: %s", sanitize(str(exc)))
                 return
             raise DeviceStateError(serial=self.serial, state="disconnected") from exc
+        finally:
+            if not completed or not writer.alive:
+                await asyncio.shield(self._drop_touch_writer())
 
     # ── diagnostics ─────────────────────────────────────────────────────────
 

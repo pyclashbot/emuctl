@@ -12,6 +12,8 @@ import asyncio
 import stat
 import struct
 import sys
+import time
+from concurrent.futures import CancelledError as FuturesCancelledError
 from pathlib import Path
 from typing import Any
 
@@ -466,6 +468,30 @@ def test_constructor_rejects_bad_inputs() -> None:
         FastAdbSession(SERIAL, hold_ms=5000)
 
 
+def test_direct_session_honours_adb_server_port_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ADB_SERVER_PORT", "5041")
+
+    assert FastAdbSession(SERIAL).adb_prefix == ("adb", "-P", "5041")
+    # An explicit overlay wins over the process environment, and an explicit
+    # constructor argument wins over both.
+    assert FastAdbSession(SERIAL, env={"ADB_SERVER_PORT": "5555"}).adb_prefix == ("adb", "-P", "5555")
+    assert FastAdbSession(SERIAL, adb_server_port=1234, env={"ADB_SERVER_PORT": "5555"}).adb_prefix == (
+        "adb",
+        "-P",
+        "1234",
+    )
+
+
+def test_direct_session_rejects_an_invalid_adb_server_port_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ADB_SERVER_PORT", "not-a-port")
+    with pytest.raises(InvalidArgumentError):
+        FastAdbSession(SERIAL)
+
+
 def test_probe_touch_negotiates_a_writer(device_bin: tuple[Path, Path, Path]) -> None:
     (device_bin[0].parent / "getevent.txt").write_text(GETEVENT_MULTITOUCH)
     executor = _ShellExecutor(device_bin[0], _png_stub())
@@ -527,14 +553,17 @@ def test_probe_touch_rejects_unreleasable_devices(device_bin: tuple[Path, Path, 
 class _FailOnReleaseWriter(_FakeWriter):
     """Down succeeds, the release write dies (the classic stuck-finger path)."""
 
-    def __init__(self) -> None:
+    def __init__(self, on_fail: Any = None) -> None:
         super().__init__()
         self.writes_attempted = 0
+        self._on_fail = on_fail
 
     async def write(self, data: bytes, *, timeout: float | None = None, operation: str = "write") -> None:
         self.writes_attempted += 1
         if self.writes_attempted == 2:
             self.alive = False
+            if self._on_fail is not None:
+                await self._on_fail()
             raise BrokenPipeError("writer died before the release")
         self.writes.append(data)
 
@@ -567,9 +596,16 @@ class _InterruptOnReleaseWriter(_FakeWriter):
         self.writes.append(data)
 
 
-def test_failed_release_after_the_writer_died_drops_the_writer_and_raises(
+def _write_input_stub(device_bin: tuple[Path, Path, Path], body: str) -> None:
+    _write_executable(device_bin[0] / "input", f'#!/bin/sh\necho "$@" >> "{device_bin[2]}"\n{body}')
+
+
+def test_failed_direct_tap_release_raises_when_the_fallback_exits_nonzero(
     device_bin: tuple[Path, Path, Path],
 ) -> None:
+    # Android <= 9 / any device without `input motionevent` rejects the release
+    # command. A nonzero rc must never be reported as a successful tap.
+    _write_input_stub(device_bin, "exit 1\n")
     executor = _ShellExecutor(device_bin[0], _png_stub())
 
     async def body(session: FastAdbSession) -> tuple[_FailOnReleaseWriter, bool]:
@@ -578,21 +614,146 @@ def test_failed_release_after_the_writer_died_drops_the_writer_and_raises(
         session._touch_writer = writer  # ty: ignore[invalid-assignment]
         session._caps.add(FastCapability.DIRECT_TOUCH)
 
-        async def broken_run(*args: object, **kwargs: object) -> tuple[str, int]:
-            raise OSError("shell died before the fallback release")
-
-        session._run = broken_run  # ty: ignore[invalid-assignment]
         with pytest.raises(DeviceStateError) as excinfo:
             await session.tap(10, 20)
         assert excinfo.value.state == "disconnected"
         assert excinfo.value.serial == SERIAL
-        return writer, session._touch_writer is None and FastCapability.DIRECT_TOUCH not in session._caps
+        cleaned = session._touch_writer is None and FastCapability.DIRECT_TOUCH not in session._caps
+        return writer, cleaned
 
     writer, cleaned = asyncio.run(_with_session(executor, body))
     assert writer.closed
     assert cleaned
-    # A tap that failed to release must never fall through to `input tap`.
-    assert not device_bin[2].exists() or "tap" not in device_bin[2].read_text()
+    assert device_bin[2].read_text().split() == ["motionevent", "UP", "0", "0"]
+
+
+def test_failed_direct_swipe_release_raises_when_the_fallback_exits_nonzero(
+    device_bin: tuple[Path, Path, Path],
+) -> None:
+    _write_input_stub(device_bin, "exit 1\n")
+    executor = _ShellExecutor(device_bin[0], _png_stub())
+
+    async def body(session: FastAdbSession) -> _FailOnReleaseWriter:
+        writer = _FailOnReleaseWriter()
+        session._touch = parse_getevent(GETEVENT_MULTITOUCH)[0]
+        session._touch_writer = writer  # ty: ignore[invalid-assignment]
+        session._caps.add(FastCapability.DIRECT_TOUCH)
+
+        with pytest.raises(DeviceStateError):
+            await session.swipe(10, 20, 30, 40, duration_ms=120)
+        assert session._touch_writer is None
+        assert FastCapability.DIRECT_TOUCH not in session._caps
+        return writer
+
+    writer = asyncio.run(_with_session(executor, body))
+    assert writer.closed
+    # The failed swipe must not fall through to a second `input swipe`.
+    assert device_bin[2].read_text().split() == ["motionevent", "UP", "0", "0"]
+
+
+def test_release_after_shell_death_never_respawns_a_shell_or_writer(
+    device_bin: tuple[Path, Path, Path],
+) -> None:
+    executor = _ShellExecutor(device_bin[0], _png_stub())
+
+    async def body(session: FastAdbSession) -> tuple[_FailOnReleaseWriter, int]:
+        shell = session._shell
+        assert shell is not None
+
+        async def kill_shell() -> None:
+            await shell.write(b"exit\n", timeout=1)
+            await asyncio.sleep(0.2)
+            assert not shell.alive
+
+        writer = _FailOnReleaseWriter(kill_shell)
+        session._touch = parse_getevent(GETEVENT_MULTITOUCH)[0]
+        session._touch_writer = writer  # ty: ignore[invalid-assignment]
+        session._caps.add(FastCapability.DIRECT_TOUCH)
+
+        before = len(executor.spawns)
+        with pytest.raises(DeviceStateError):
+            await session.tap(10, 20)
+        assert session._touch_writer is None
+        assert FastCapability.DIRECT_TOUCH not in session._caps
+        return writer, len(executor.spawns) - before
+
+    writer, spawned = asyncio.run(_with_session(executor, body))
+    assert spawned == 0
+    assert writer.closed
+
+
+def test_release_after_failure_is_bounded_by_its_cap(
+    device_bin: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_input_stub(device_bin, "sleep 0.5\n")
+    monkeypatch.setattr("emuctl.fast._RELEASE_CAP_S", 0.1)
+    executor = _ShellExecutor(device_bin[0], _png_stub())
+
+    async def body(session: FastAdbSession) -> float:
+        writer = _FailOnReleaseWriter()
+        session._touch = parse_getevent(GETEVENT_MULTITOUCH)[0]
+        session._touch_writer = writer  # ty: ignore[invalid-assignment]
+        session._caps.add(FastCapability.DIRECT_TOUCH)
+
+        started = time.monotonic()
+        with pytest.raises(DeviceStateError):
+            await session.tap(10, 20)
+        return time.monotonic() - started
+
+    elapsed = asyncio.run(_with_session(executor, body))
+    # The old release path hardcoded 2.0 s after an unbounded shell reopen.
+    assert elapsed < 1.0
+
+
+class _CancelOnReleaseWriter(_FakeWriter):
+    """Down succeeds, then the release write raises CancelledError."""
+
+    async def write(self, data: bytes, *, timeout: float | None = None, operation: str = "write") -> None:
+        if len(self.writes) == 1:
+            self.alive = False
+            raise asyncio.CancelledError
+        self.writes.append(data)
+
+
+def test_cancelled_direct_tap_releases_and_drops_the_writer(
+    device_bin: tuple[Path, Path, Path],
+) -> None:
+    executor = _ShellExecutor(device_bin[0], _png_stub())
+
+    async def body(session: FastAdbSession) -> _CancelOnReleaseWriter:
+        writer = _CancelOnReleaseWriter()
+        session._touch = parse_getevent(GETEVENT_MULTITOUCH)[0]
+        session._touch_writer = writer  # ty: ignore[invalid-assignment]
+        session._caps.add(FastCapability.DIRECT_TOUCH)
+        with pytest.raises(asyncio.CancelledError):
+            await session.tap(10, 20)
+        assert session._touch_writer is None
+        assert FastCapability.DIRECT_TOUCH not in session._caps
+        return writer
+
+    writer = asyncio.run(_with_session(executor, body))
+    assert writer.closed
+    assert device_bin[2].read_text().split() == ["motionevent", "UP", "0", "0"]
+
+
+def test_sync_facade_cancelled_tap_drops_the_writer(device_bin: tuple[Path, Path, Path]) -> None:
+    executor = _ShellExecutor(device_bin[0], _png_stub())
+    facade = FastAdbSessionSync(SERIAL, _executor=executor)
+    facade.open()
+    try:
+        writer = _CancelOnReleaseWriter()
+        facade.aio._touch = parse_getevent(GETEVENT_MULTITOUCH)[0]
+        facade.aio._touch_writer = writer  # ty: ignore[invalid-assignment]
+        facade.aio._caps.add(FastCapability.DIRECT_TOUCH)
+
+        with pytest.raises(FuturesCancelledError):
+            facade.tap(10, 20)
+
+        assert writer.closed
+        assert facade.aio._touch_writer is None
+        assert FastCapability.DIRECT_TOUCH not in facade.capabilities
+    finally:
+        facade.close()
 
 
 def test_direct_tap_does_not_swallow_keyboard_interrupt(device_bin: tuple[Path, Path, Path]) -> None:

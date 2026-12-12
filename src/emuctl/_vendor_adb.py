@@ -29,9 +29,14 @@ __all__ = ["AdbTransport", "resolve_vendor_adb"]
 _LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"127.0.0.1", "localhost"})
 
 # MEmu exposes each instance's guest adbd on 21503 + 10*i. The port identifies
-# the vendor for binary lookup; it is never used as the adb server port.
+# the vendor for binary lookup; it is never used as the adb server port. Multi-
+# instance installs stay far below the ephemeral range, so cap the window at a
+# plausible 100 instances (21503..22493) instead of matching every port that
+# happens to fit the stride.
 _MEMU_BASE_PORT: Final[int] = 21503
 _MEMU_PORT_STRIDE: Final[int] = 10
+_MEMU_MAX_INSTANCES: Final[int] = 100
+_MEMU_MAX_PORT: Final[int] = _MEMU_BASE_PORT + _MEMU_PORT_STRIDE * (_MEMU_MAX_INSTANCES - 1)
 
 _MEMU_ADB: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
     ("ProgramFiles", ("Microvirt", "MEmu", "adb.exe")),
@@ -83,7 +88,7 @@ def _memu_serial(serial: str) -> bool:
         return False
     if host is None or host not in _LOOPBACK_HOSTS or port is None:
         return False
-    return port >= _MEMU_BASE_PORT and (port - _MEMU_BASE_PORT) % _MEMU_PORT_STRIDE == 0
+    return _MEMU_BASE_PORT <= port <= _MEMU_MAX_PORT and (port - _MEMU_BASE_PORT) % _MEMU_PORT_STRIDE == 0
 
 
 def _memu_binary() -> str | None:
@@ -109,6 +114,11 @@ def resolve_vendor_adb(
     selects MEmu's bundled ``adb.exe`` when it exists under ``ProgramFiles`` /
     ``ProgramFiles(x86)``. The returned ``server_port`` is always the caller's
     ``server_port`` (or ``None``); the device port is never promoted to ``-P``.
+
+    Limitation: only the ``ProgramFiles`` / ``ProgramFiles(x86)`` roots are
+    searched. A custom MEmu install recorded only under ``Uninstall\\MEmu``
+    ``InstallLocation`` is not discovered here; pass ``path=`` explicitly for
+    those hosts.
 
     An explicit ``path`` wins. An explicit ``server_port`` disables vendor-binary
     lookup entirely, so an older bundled client is never paired with a caller's
