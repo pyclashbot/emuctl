@@ -13,6 +13,33 @@ Before 1.0, a minor release may contain breaking changes; those are called out b
 - `CHANGELOG.md`, maintained by hand, with an entry for every user-visible change.
 - Google Play Games on PC backend adapter (`google-play:<serial>`): bundled-ADB discovery, interaction, and display configuration on Windows (boot stays gated).
 - BlueStacks Air backend adapter (`bluestacks-air:<instance>`): macOS lifecycle, configuration, and discovery through the BlueStacks conf store.
+- Optional `FastAdbSession` (`emuctl.fast`, plus the sync `open_session_sync()`): one
+  persistent `adb shell` per device, raw `screencap` capture (12/16-byte header parsed in
+  place, BGR(A) output, no PNG encode), direct `/dev/input/eventN` touch with
+  `input tap`/`input swipe` fallback, negotiated `RAW_SCREENSHOT`/`DIRECT_TOUCH`
+  capabilities, and shell reconnect. It is additive: `AdbController`'s
+  `screenshot()`/`click()` contract is unchanged.
+- `resolve_vendor_adb()` (+ `AdbTransport`): on Windows, resolve a loopback MEmu
+  serial (21503 + 10*i) to MEmu's bundled adb **client**; explicit `path` always
+  wins and an explicit `server_port` disables vendor-binary lookup. The device
+  serial port is never promoted to the adb server port (`-P`), and BlueStacks'
+  private server port is supplied explicitly rather than inferred from a serial.
+  `FastAdbSession` uses it automatically; serial parsing is stdlib
+  `urllib.parse`. The MEmu serial window is bounded to 100 instances
+  (21503..22493) so ephemeral loopback ports are never mistaken for MEmu.
+
+### Fixed
+
+- `FastAdbSession` direct touch: a failed gesture release now checks the
+  fallback `input motionevent UP` exit code and raises
+  `DeviceStateError(serial, "disconnected")` when the finger could not be
+  lifted, instead of reporting a silent success. The release is bounded by a
+  cap, never reopens a shell or respawns the touch writer while releasing, and
+  cancellation/`KeyboardInterrupt` still drops the dead writer and
+  `DIRECT_TOUCH` capability.
+- `FastAdbSession` now honours `ADB_SERVER_PORT` (constructor `env` overlay, then
+  the process environment) when no explicit `adb_server_port` is passed, so a
+  direct session and the facade agree on the server transport.
 
 ## [0.1.0] - 2026-11-23
 
