@@ -299,7 +299,8 @@ class BlueStacksAirController(_AdbMiddleLayer):
         self.adb_server_port: int | None = self._bs.adb_server_port
         self._adb_host: str = cfg.adb.host
         self._serial: str = ""
-        self._target: tuple[str, int] | None = None  # (internal, adb port)
+        self._internal_name: str | None = None  # cached identity (survives launches)
+        self._target: tuple[str, int] | None = None  # last (internal, adb port) observation
         self._spawned: _ProcessHandle | None = None  # retained, untracked
         self._executor = _executor if _executor is not None else ProcessExecutor()
         logger.debug("bind bluestacks-air ref=%s", sanitize(str(ref)))
@@ -339,17 +340,33 @@ class BlueStacksAirController(_AdbMiddleLayer):
             return doc, _meta.parse(meta_path.read_text(encoding="utf-8", errors="replace"))
         return doc, _meta.synthesize(doc)  # cold: in-memory synthesis
 
+    def _internal(self) -> str:
+        """The BOUND key's internal name (identity), cached: identity survives
+        stop/start (§3), unlike the transport port. A miss is a stale ref ⇒
+        ``InstanceNotFoundError``; store failures surface (§1.4)."""
+        if self._internal_name is None:
+            doc, meta = self._store()
+            internal = _meta.internal_for(meta, self._ref.key) or _conf.internal_by_display(doc, self._ref.key)
+            if internal is None:
+                raise InstanceNotFoundError(instance_ref=str(self._ref))
+            self._internal_name = internal
+        return self._internal_name
+
     def _target_and_port(self) -> tuple[str, int]:
-        """(internal, adb port) for the BOUND key, cached (shared lookup):
-        MIM metadata Name → internal, conf ``display_name`` fallback; a
-        miss is a stale ref ⇒ InstanceNotFoundError; a missing/nonsensical
-        port is the typed conf error (never a guessed serial)."""
-        if self._target is not None:
-            return self._target
+        """(internal, adb port) for the BOUND key (shared lookup): MIM metadata
+        Name → internal, conf ``display_name`` fallback; a miss is a stale ref ⇒
+        InstanceNotFoundError; a missing/nonsensical port is the typed conf error
+        (never a guessed serial).
+
+        The port is re-read on EVERY call: Air rewrites ``status.adb_port`` when
+        the app restarts, so a port cached before ``_start`` is stale by the time
+        ``restart()`` attaches to the freshly launched guest. Identity is
+        re-checked here too, so a ref deleted mid-session goes stale (§3)."""
         doc, meta = self._store()
         internal = _meta.internal_for(meta, self._ref.key) or _conf.internal_by_display(doc, self._ref.key)
         if internal is None:
             raise InstanceNotFoundError(instance_ref=str(self._ref))
+        self._internal_name = internal
         port = _conf.instance_adb_port(doc, internal)
         self._target = (internal, port)
         logger.debug(
@@ -475,12 +492,20 @@ class BlueStacksAirController(_AdbMiddleLayer):
     async def _transport_ready(self) -> bool:
         """One bounded cold-boot probe for :func:`emuctl.waits.wait_until`.
 
-        Attempts the private-server ``connect`` and then the shared
-        ``is_reachable`` data probe (transport/exit-status truth only — no
-        vendor stdout parsing). Both failures and not-yet-up states are
-        negative data here; the deadline in ``wait_until`` owns the budget.
+        Re-derives the serial from the conf on EVERY probe: the app may still
+        be rewriting ``status.adb_port`` while the guest comes up, so a serial
+        read once before the poll can point at the dead endpoint. A store that
+        is mid-rewrite is "not ready yet", not a failure. Attempts the
+        private-server ``connect`` and then the shared ``is_reachable`` data
+        probe (transport/exit-status truth only — no vendor stdout parsing).
+        Both failures and not-yet-up states are negative data here; the
+        deadline in ``wait_until`` owns the budget.
         """
         await asyncio.sleep(_BOOT_POLL_S)
+        try:
+            self._serial = f"127.0.0.1:{self._target_and_port()[1]}"
+        except (ConfigError, ConfigValidationError):
+            return False  # the vendor is still rewriting its conf store
         try:
             await self._run_adb(
                 ["connect", self._serial],
@@ -519,10 +544,13 @@ class BlueStacksAirController(_AdbMiddleLayer):
         fallback-to-default-VM launch is banned (provisioning-as-identity
         laundering, §Identity)."""
         del timeout  # the spawn seam is immediate; boot is not await-based
-        internal, _port = self._target_and_port()
+        internal, _port = self._target_and_port()  # re-checks identity before I/O
         argv = _require_argv(self._launch_argv(internal))
         logger.debug("bluestacks-air start argv=%s", [sanitize(a) for a in argv])
         self._spawned = await self._executor.spawn_detached(argv, operation="bluestacks-air start")
+        # The fresh launch rewrites status.adb_port: the next device verb must
+        # re-derive the serial instead of reusing the pre-launch endpoint.
+        self._serial = ""
         return None
 
     async def _stop(self, timeout: float | None) -> None:
@@ -534,7 +562,7 @@ class BlueStacksAirController(_AdbMiddleLayer):
         Then wait (bounded, shared deadline) until the player is gone: a
         still-exiting app can rewrite ``bluestacks.conf`` after our
         configure-while-stopped write and hold the single-instance lock."""
-        internal, _port = self._target_and_port()
+        internal = self._internal()
         start = time.monotonic()
         deadline = None if timeout is None else start + timeout
         argv = ["pkill", "-f", self._pgrep_pattern(internal)]
@@ -574,7 +602,7 @@ class BlueStacksAirController(_AdbMiddleLayer):
         # Our spawn exited (or never existed): re-observe through the scoped
         # pattern instead of inferring "stopped" from the handle (§1.4).
         try:
-            internal, _port = self._target_and_port()
+            internal = self._internal()
         except InstanceNotFoundError:
             return False  # no mapped instance: there is nothing of ours to observe
         argv = ["pgrep", "-f", self._pgrep_pattern(internal)]
@@ -606,7 +634,7 @@ class BlueStacksAirController(_AdbMiddleLayer):
         ]
         if not translated:
             return DisplayState(None, None, None)
-        internal, _port = self._target_and_port()
+        internal, _port = self._target_and_port()  # re-checks identity before I/O
         doc, _meta_view = self._store()
         new_doc = _conf.translate(doc, internal, translated)
         if new_doc == doc:
@@ -723,20 +751,16 @@ class BlueStacksAirController(_AdbMiddleLayer):
             return left if left is not None else _BOOT_READY_TIMEOUT_S
 
         async def attach(budget_left: float | None) -> None:
-            """The private-server connect phase: wait (bounded) for the
-            spawned guest to accept the connect against the private server,
-            then register the transport."""
-            record = await self._get_instance(self._ref, budget_left)
-            if record is None:
-                raise InstanceNotFoundError(instance_ref=str(self._ref))
-            serial = f"127.0.0.1:{record.details['adb_port']}"
-            self._serial = serial
+            """The private-server connect phase: wait (bounded) for the spawned
+            guest to accept the connect against the private server, then register
+            the transport. The serial is re-derived inside each probe because the
+            app may still be rewriting status.adb_port while it boots."""
             await wait_until(
                 self._transport_ready,
                 operation="restart",
                 timeout=boot_budget(budget_left),
             )
-            logger.debug("bluestacks-air restart connected serial=%s", sanitize(serial))
+            logger.debug("bluestacks-air restart connected serial=%s", sanitize(self._serial))
 
         async def settle(budget_left: float | None) -> None:
             """Settle: wait (bounded) for the first screenshot that decodes —
