@@ -700,6 +700,98 @@ async def test_restart_scripted_phase_order(air_module: Any, tmp_path: Path) -> 
 
 
 @_sync
+async def test_restart_rediscovers_the_adb_port_after_launch(air_module: Any, tmp_path: Path) -> None:
+    """Air rewrites ``status.adb_port`` when the app restarts: the port cached
+    before the launch must not be reused for the attach (a stale serial would
+    poll ``connect`` against the old endpoint until the boot deadline)."""
+    tools, conf = _make_env(tmp_path)
+    calls: list[list[str]] = []
+
+    def respond(argv: list[str]) -> _FakeHandle:
+        head = Path(argv[0]).name
+        if head == "pgrep":
+            return _FakeHandle(returncode=1)
+        if head == "pkill":
+            return _FakeHandle(returncode=0)
+        if head == "BlueStacks":
+            conf.write_text('bst.instance.Tiramisu64.status.adb_port="6200"\n', encoding="utf-8")
+            return _SpawnedHandle()
+        if head == "hd-adb":
+            if "screencap" in argv:
+                return _FakeHandle(stdout=_png(), returncode=0)
+            return _FakeHandle(returncode=0)
+        return _FakeHandle()
+
+    ctl = _make(air_module, calls, respond, config=_config(tools, conf))
+    await ctl.restart(timeout=None)
+
+    assert ctl._serial == "127.0.0.1:6200"
+    connects = [call for call in calls if "connect" in call]
+    assert connects and all(call[-1] == "127.0.0.1:6200" for call in connects)
+
+
+@_sync
+async def test_start_invalidates_the_cached_serial(air_module: Any, tmp_path: Path) -> None:
+    """A direct start() relaunches the app too: the next device verb must not keep
+    using the pre-launch endpoint (same defect class as restart's attach)."""
+    tools, conf = _make_env(tmp_path)
+    calls: list[list[str]] = []
+
+    def respond(argv: list[str]) -> _FakeHandle:
+        head = Path(argv[0]).name
+        if head == "BlueStacks":
+            return _SpawnedHandle()
+        return _FakeHandle()
+
+    ctl = _make(air_module, calls, respond, config=_config(tools, conf))
+    await ctl._vendor_run(["shell", "echo", "x"])
+    assert ctl._serial == "127.0.0.1:5555"
+
+    conf.write_text('bst.instance.Tiramisu64.status.adb_port="6200"\n', encoding="utf-8")
+    await ctl.start()
+    assert ctl._serial == ""
+    await ctl._vendor_run(["shell", "echo", "x"])
+    assert ctl._serial == "127.0.0.1:6200"
+    assert "127.0.0.1:6200" in calls[-1]
+
+
+@_sync
+async def test_attach_rediscovers_a_late_port_rewrite(
+    air_module: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The app may rewrite status.adb_port AFTER the launch returns: the boot poll
+    must re-read the conf per probe, not pin the serial once before polling."""
+    monkeypatch.setattr(air_module, "_BOOT_POLL_S", 0.0)
+    tools, conf = _make_env(tmp_path)
+    calls: list[list[str]] = []
+    rewritten = {"done": False}
+
+    def respond(argv: list[str]) -> _FakeHandle:
+        head = Path(argv[0]).name
+        if head == "pgrep":
+            return _FakeHandle(returncode=1)
+        if head == "pkill":
+            return _FakeHandle(returncode=0)
+        if head == "BlueStacks":
+            return _SpawnedHandle()
+        if head == "hd-adb":
+            if "connect" in argv and not rewritten["done"]:
+                rewritten["done"] = True
+                conf.write_text('bst.instance.Tiramisu64.status.adb_port="6200"\n', encoding="utf-8")
+                return _FakeHandle(returncode=0)
+            if "127.0.0.1:5555" in argv:
+                return _FakeHandle(stderr=b"device '127.0.0.1:5555' not found", returncode=1)
+            if "screencap" in argv:
+                return _FakeHandle(stdout=_png(), returncode=0)
+            return _FakeHandle(returncode=0)
+        return _FakeHandle()
+
+    ctl = _make(air_module, calls, respond, config=_config(tools, conf))
+    await ctl.restart(timeout=5)
+    assert ctl._serial == "127.0.0.1:6200"
+
+
+@_sync
 async def test_restart_running_instance_stops_scoped(
     air_module: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
