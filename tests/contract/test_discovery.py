@@ -126,6 +126,7 @@ def test_discover_default_order_is_by_backend_id(windows_host: Any) -> None:
     # Default discovery walks the registry: ADB + BlueStacks Air + Google Play shipped here.
     assert [status.backend for status in report.backends] == [
         BackendId.ADB,
+        BackendId.AVD,
         BackendId.BLUESTACKS,
         BackendId.BLUESTACKS_AIR,
         BackendId.GOOGLE_PLAY,

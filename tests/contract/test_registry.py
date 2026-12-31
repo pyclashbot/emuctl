@@ -27,6 +27,15 @@ REMOVED_MODULES = (
 
 NEVER_IMPORT = (ADB_MODULE, *REMOVED_MODULES)
 
+CONFORMANCE_ROWS = [
+    (BackendId.ADB, True),
+    (BackendId.MEMU, True),
+    (BackendId.BLUESTACKS, True),
+    (BackendId.BLUESTACKS_AIR, True),
+    (BackendId.GOOGLE_PLAY, True),
+    (BackendId.AVD, False),
+]
+
 
 @pytest.fixture
 def reg() -> Any:
@@ -80,6 +89,7 @@ def test_registry_has_the_implemented_rows(reg: Any) -> None:
         BackendId.BLUESTACKS,
         BackendId.BLUESTACKS_AIR,
         BackendId.GOOGLE_PLAY,
+        BackendId.AVD,
     }
     assert isinstance(registry[BackendId.ADB], reg.BackendSpec)
     assert isinstance(registry[BackendId.MEMU], reg.BackendSpec)
@@ -173,14 +183,7 @@ def test_refusal_unknown_id_first(reg: Any, no_backend_imports: None) -> None:
     assert [name for name in NEVER_IMPORT if name in sys.modules] == []
 
 
-@pytest.mark.parametrize(
-    "backend",
-    [
-        BackendId.MEMU,
-        BackendId.BLUESTACKS,
-        BackendId.AVD,
-    ],
-)
+@pytest.mark.parametrize("backend", [BackendId.AVD])
 def test_removed_backends_refuse_cleanly(reg: Any, backend: BackendId, no_backend_imports: None) -> None:
     with pytest.raises(BackendNotAvailableError) as excinfo:
         reg.resolve_backend(backend)

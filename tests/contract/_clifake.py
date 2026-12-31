@@ -95,9 +95,7 @@ def ok(stdout: bytes = b"", stderr: bytes = b"", returncode: int = 0) -> FakeHan
     return FakeHandle(stdout=stdout, stderr=stderr, returncode=returncode)
 
 
-def failing(
-    stdout: bytes = b"", stderr: bytes = b"adb: device offline", returncode: int = 1
-) -> FakeHandle:
+def failing(stdout: bytes = b"", stderr: bytes = b"adb: device offline", returncode: int = 1) -> FakeHandle:
     """A child that exits nonzero — the §2 rc gate maps it to VendorCommandError."""
     return FakeHandle(stdout=stdout, stderr=stderr, returncode=returncode)
 

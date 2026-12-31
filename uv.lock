@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.12"
 
 [[package]]
@@ -319,11 +319,7 @@ requires-dist = [
     { name = "pymemuc", marker = "extra == 'all'", specifier = ">=0.6,<0.7" },
     { name = "pymemuc", marker = "extra == 'memu'", specifier = ">=0.6,<0.7" },
 ]
-<<<<<<< HEAD
-provides-extras = ["cli", "google-play", "bluestacks", "all"]
-=======
-provides-extras = ["cli", "memu", "all"]
->>>>>>> 13f8fcd (feat(memu): add the MEmu backend adapter)
+provides-extras = ["cli", "google-play", "bluestacks", "avd", "memu", "all"]
 
 [package.metadata.requires-dev]
 dev = [

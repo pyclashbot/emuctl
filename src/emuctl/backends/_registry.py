@@ -106,6 +106,7 @@ _SPEC_TABLE: Final[dict[BackendId, BackendSpec | None]] = {
             "(or bluestacks.conf display_name); referential."
         ),
         validate_key=_validate_vm_name,
+    ),
     BackendId.BLUESTACKS_AIR: BackendSpec(
         backend=BackendId.BLUESTACKS_AIR,
         extra="bluestacks",
@@ -140,6 +141,7 @@ _SPEC_TABLE: Final[dict[BackendId, BackendSpec | None]] = {
         ),
         validate_key=validate_serial,
     ),
+    BackendId.AVD: None,
 }
 
 

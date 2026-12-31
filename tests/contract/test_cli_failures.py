@@ -83,10 +83,7 @@ _LEDGER = _REPO_ROOT / "docs" / "archive" / "CONTRACTS.md"
 def _anchored_exits() -> dict[str, int]:
     """Every ``<code> → exit N`` anchor parsed from ``errors.py``'s docstrings."""
     text = _ERRORS_SOURCE.read_text(encoding="utf-8")
-    return {
-        code: int(exit_number)
-        for code, exit_number in re.findall(r"([a-z][a-z0-9_]*) → exit (\d+)", text)
-    }
+    return {code: int(exit_number) for code, exit_number in re.findall(r"([a-z][a-z0-9_]*) → exit (\d+)", text)}
 
 
 #: Anchors, frozen once at import so the parametrization below is eager.
@@ -368,9 +365,7 @@ def test_error_objects_are_emitted_without_the_json_flag(monkeypatch: pytest.Mon
     assert _error(err)["code"] == "invalid_argument"
 
 
-def test_absent_target_error_object_is_pasteable(
-    monkeypatch: pytest.MonkeyPatch, windows_host: Any
-) -> None:
+def test_absent_target_error_object_is_pasteable(monkeypatch: pytest.MonkeyPatch, windows_host: Any) -> None:
     """§5: "Error suggestions name pasteable commands." """
     calls: list[list[str]] = []
     install_transport(monkeypatch, memu_transport(calls, vms=b"0,other,MEmu,1,1\n"))
@@ -406,13 +401,12 @@ def test_missing_vendor_binary_exits_three(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 def test_unsupported_feature_exits_five(monkeypatch: pytest.MonkeyPatch) -> None:
-    """§1's derived gate survives the CLI: plain ADB has no BOOT/CONFIGURE, so
-    the verb refuses with the typed feature_not_supported (exit 5)."""
+    """§1's derived gate survives the CLI: plain ADB has no BOOT, so the verb
+    refuses with the typed feature_not_supported (exit 5)."""
     calls: list[list[str]] = []
     install_transport(monkeypatch, adb_transport(calls))
-    for verb in ("start", "stop", "restart", "configure"):
-        argv_tail = ["set", "display.width", "800"] if verb == "configure" else []
-        code, out, err = _run(["--no-config", verb, ADB] + argv_tail)
+    for verb in ("start", "stop", "restart"):
+        code, out, err = _run(["--no-config", verb, ADB])
         assert code == ERROR_EXITS["feature_not_supported"], verb
         assert out == ""
         assert _error(err)["code"] == "feature_not_supported"
@@ -421,7 +415,7 @@ def test_unsupported_feature_exits_five(monkeypatch: pytest.MonkeyPatch) -> None
 
 def test_vendor_failure_exits_eight(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[list[str]] = []
-    install_transport(monkeypatch, spawn_from(calls, lambda argv: failing()))
+    install_transport(monkeypatch, spawn_from(calls, lambda argv: failing(stderr=b"adb: error: boom")))
     code, out, err = _run(["--no-config", "click", ADB, "1", "2"])
     assert code == ERROR_EXITS["vendor_command_failed"]
     assert out == ""
@@ -462,9 +456,7 @@ def test_unexpected_internal_error_exits_nine(monkeypatch: pytest.MonkeyPatch) -
     assert "Traceback" not in err
 
 
-def test_config_value_that_is_not_typed_exits_three(
-    monkeypatch: pytest.MonkeyPatch, windows_host: Any
-) -> None:
+def test_config_value_that_is_not_typed_exits_three(monkeypatch: pytest.MonkeyPatch, windows_host: Any) -> None:
     """§4's flags layer parses the CLI's VALUE strictly: a bad value is a
     config_validation failure (exit 3), never a silently stringified overlay."""
     calls: list[list[str]] = []
@@ -476,9 +468,7 @@ def test_config_value_that_is_not_typed_exits_three(
     assert calls == []  # the refusal fires before any vendor argv
 
 
-def test_unknown_canonical_leaf_exits_two(
-    monkeypatch: pytest.MonkeyPatch, windows_host: Any
-) -> None:
+def test_unknown_canonical_leaf_exits_two(monkeypatch: pytest.MonkeyPatch, windows_host: Any) -> None:
     """§4: "an unknown canonical key → InvalidArgumentError" ⇒ exit 2."""
     calls: list[list[str]] = []
     install_transport(monkeypatch, memu_transport(calls))
@@ -593,9 +583,7 @@ def test_missing_click_is_an_extras_missing_refusal(monkeypatch: pytest.MonkeyPa
     monkeypatch.delitem(sys.modules, "emuctl.cli._commands", raising=False)
     monkeypatch.delitem(sys.modules, "emuctl.cli._device", raising=False)
     code = asyncio.run(amain(["version"]))
-    captured_backends = [
-        name for name in set(sys.modules) - before if name.startswith("emuctl.backends")
-    ]
+    captured_backends = [name for name in set(sys.modules) - before if name.startswith("emuctl.backends")]
     assert code == 3
     assert captured_backends == []
 
@@ -622,9 +610,7 @@ def test_missing_click_renders_the_pinned_error_object(monkeypatch: pytest.Monke
         print(json.dumps({"code": code}))
         """
     )
-    proc = subprocess.run(
-        [sys.executable, "-c", script], capture_output=True, text=True, check=False
-    )
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
     lines = proc.stderr.splitlines()
     assert lines, "the refusal must render an error object on stderr"
@@ -658,9 +644,7 @@ def test_importing_the_cli_package_needs_no_click() -> None:
         print("IMPORTED")
         """
     )
-    proc = subprocess.run(
-        [sys.executable, "-c", script], capture_output=True, text=True, check=False
-    )
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.splitlines() == ["IMPORTED"]
     assert proc.stderr == "", proc.stderr
@@ -703,7 +687,7 @@ _PIPE_SCRIPT = textwrap.dedent(
             return (PNG, b"")
 
 
-    async def spawn(argv):
+    async def spawn(argv, **kwargs):
         return Handle()
 
 

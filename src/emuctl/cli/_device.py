@@ -123,13 +123,9 @@ def screenshot_cmd(options: Options, target: str, path: str | None, to_stdout: b
     usage refusal (a raw-bytes path cannot carry a JSON wrapper).
     """
     if path is None and not to_stdout:
-        raise click.UsageError(
-            "screenshot requires EXACTLY ONE of -o FILE / --stdout (neither was given)"
-        )
+        raise click.UsageError("screenshot requires EXACTLY ONE of -o FILE / --stdout (neither was given)")
     if path is not None and to_stdout:
-        raise click.UsageError(
-            "screenshot requires EXACTLY ONE of -o FILE / --stdout (both were given)"
-        )
+        raise click.UsageError("screenshot requires EXACTLY ONE of -o FILE / --stdout (both were given)")
     if to_stdout and options.as_json:
         raise click.UsageError("--json cannot be combined with --stdout (the raw-bytes path)")
     return _screenshot(options, target, path, to_stdout)
@@ -170,9 +166,7 @@ async def _screenshot(options: Options, target: str, path: str | None, to_stdout
 @click.argument("target", metavar="TARGET")
 @click.argument("x", type=int)
 @click.argument("y", type=int)
-@click.option(
-    "--count", type=click.IntRange(min=1), default=1, show_default=True, help="Taps to send."
-)
+@click.option("--count", type=click.IntRange(min=1), default=1, show_default=True, help="Taps to send.")
 @click.option(
     "--interval",
     type=float,
@@ -218,16 +212,12 @@ async def _click(options: Options, target: str, x: int, y: int, count: int, inte
     help="Swipe duration in milliseconds.",
 )
 @click.pass_obj
-def swipe_cmd(
-    options: Options, target: str, x1: int, y1: int, x2: int, y2: int, duration_ms: int
-) -> Any:
+def swipe_cmd(options: Options, target: str, x1: int, y1: int, x2: int, y2: int, duration_ms: int) -> Any:
     """Swipe between absolute device pixels X1 Y1 X2 Y2."""
     return _swipe(options, target, x1, y1, x2, y2, duration_ms)
 
 
-async def _swipe(
-    options: Options, target: str, x1: int, y1: int, x2: int, y2: int, duration_ms: int
-) -> int:
+async def _swipe(options: Options, target: str, x1: int, y1: int, x2: int, y2: int, duration_ms: int) -> int:
     from emuctl import connect
 
     ref = InstanceRef.parse(target)
@@ -415,9 +405,7 @@ def restart_cmd(options: Options, target: str, app: str | None, timeout_s: float
     return _lifecycle(options, "restart", target, app, timeout_s)
 
 
-async def _lifecycle(
-    options: Options, verb: str, target: str, app: str | None, timeout_s: float | None
-) -> int:
+async def _lifecycle(options: Options, verb: str, target: str, app: str | None, timeout_s: float | None) -> int:
     from emuctl import connect
 
     ref = InstanceRef.parse(target)
@@ -462,9 +450,7 @@ def configure_cmd(options: Options, target: str, action: str, key: str, value: s
     "memu.settings.hide_toolbar", …).
     """
     if action != "set":
-        raise click.UsageError(
-            f"unknown action {action!r} for configure; the pinned v0 vocabulary is: set"
-        )
+        raise click.UsageError(f"unknown action {action!r} for configure; the pinned v0 vocabulary is: set")
     return _configure(options, target, key, value)
 
 

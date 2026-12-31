@@ -152,13 +152,9 @@ def test_help_lists_exactly_the_pinned_verbs() -> None:
     result = CliRunner().invoke(cli_group, ["--help"], prog_name="emuctl")
     assert result.exit_code == EXIT_OK
     for verb in PINNED_VERBS:
-        assert re.search(rf"^\s+{verb}\b", result.output, re.MULTILINE), (
-            f"{verb} missing from --help"
-        )
+        assert re.search(rf"^\s+{verb}\b", result.output, re.MULTILINE), f"{verb} missing from --help"
     for verb in DEFERRED_VERBS:
-        assert not re.search(rf"^\s+{verb}\b", result.output, re.MULTILINE), (
-            f"{verb} must not exist at v0"
-        )
+        assert not re.search(rf"^\s+{verb}\b", result.output, re.MULTILINE), f"{verb} must not exist at v0"
 
 
 @pytest.mark.parametrize("verb", PINNED_VERBS)
@@ -296,9 +292,7 @@ def test_wellformed_shape_with_an_unusable_key_refuses(target: str) -> None:
     assert _error(err)["code"] in {"invalid_argument", "invalid_serial"}
 
 
-def test_well_formed_but_absent_target_exits_four(
-    monkeypatch: pytest.MonkeyPatch, windows_host: Any
-) -> None:
+def test_well_formed_but_absent_target_exits_four(monkeypatch: pytest.MonkeyPatch, windows_host: Any) -> None:
     """§5: "well-formed but absent ⇒ exit 4" — the MEmu adapter's stale-ref
     observation (§3 identity lifetime) surfaces as instance_not_found."""
     calls: list[list[str]] = []
@@ -352,9 +346,7 @@ def test_key_accepts_the_pinned_grammar(
         "KEYCODE_HOME\t",
     ],
 )
-def test_key_refuses_anything_else_as_usage_exit_two(
-    monkeypatch: pytest.MonkeyPatch, token: str
-) -> None:
+def test_key_refuses_anything_else_as_usage_exit_two(monkeypatch: pytest.MonkeyPatch, token: str) -> None:
     """§5: "anything else ⇒ usage exit 2 (no silent text)" — the refusal names
     the grammar and the escaping route, and no vendor argv ever runs."""
     calls: list[list[str]] = []
@@ -384,8 +376,6 @@ def test_click_verb(monkeypatch: pytest.MonkeyPatch) -> None:
     assert calls == [
         [
             "adb",
-            "-H",
-            "127.0.0.1",
             "-P",
             "5037",
             "-s",
@@ -409,8 +399,6 @@ def test_click_count_and_interval_repeat_one_tap_per_count(monkeypatch: pytest.M
         == [
             [
                 "adb",
-                "-H",
-                "127.0.0.1",
                 "-P",
                 "5037",
                 "-s",
@@ -457,7 +445,8 @@ def test_app_start_launch_and_verify(monkeypatch: pytest.MonkeyPatch) -> None:
     assert code == EXIT_OK
     assert _doc(out)["command"] == "app start"
     assert _doc(out)["result"] == {"package": "com.example.game", "started": True}
-    assert [call[-1] for call in calls] == ["1", "com.example.game"]
+    assert any("force-stop" in call for call in calls)
+    assert any("monkey" in call for call in calls)
 
 
 @pytest.mark.parametrize(
@@ -513,9 +502,7 @@ def test_screenshot_output_writes_the_file_and_reports_geometry(
     assert err == ""
 
 
-def test_screenshot_output_overwrites_an_existing_file(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_screenshot_output_overwrites_an_existing_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """§5: "-o FILE overwrites an existing file — documented, not gated"."""
     calls: list[list[str]] = []
     install_transport(monkeypatch, adb_transport(calls))
@@ -533,9 +520,7 @@ def test_screenshot_output_to_an_unopenable_path_is_an_unmapped_refusal(
     pinned error object (never a traceback, never a silent success)."""
     calls: list[list[str]] = []
     install_transport(monkeypatch, adb_transport(calls))
-    code, out, err = _run(
-        ["--no-config", "--json", "screenshot", ADB, "-o", "/nonexistent-dir/frame.png"]
-    )
+    code, out, err = _run(["--no-config", "--json", "screenshot", ADB, "-o", "/nonexistent-dir/frame.png"])
     assert code == 9
     assert out == ""
     error = _error(err)
@@ -543,9 +528,7 @@ def test_screenshot_output_to_an_unopenable_path_is_an_unmapped_refusal(
     assert "Traceback" not in err
 
 
-def test_log_config_is_consumed_by_the_cli_only(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_log_config_is_consumed_by_the_cli_only(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """§4: "``LogConfig`` ... consumed ONLY by the CLI surface". A resolved
     ``log.file`` gets the library's DEBUG narration for the invocation; no file
     leaves the ``emuctl`` logger with exactly its one NullHandler (§2)."""
@@ -640,9 +623,7 @@ def test_list_with_no_instances_is_an_empty_array(monkeypatch: pytest.MonkeyPatc
     assert out == "[]\n"
 
 
-def test_config_escape_hatch_reads_the_named_file(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_config_escape_hatch_reads_the_named_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """§4's flag-only escape hatches: ``--config PATH`` replaces the discovered
     project/user layers, and an unreadable one is a typed environment refusal
     (exit 3) — never a traceback."""

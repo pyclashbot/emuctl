@@ -51,8 +51,7 @@ _CLI_EXTRA: Final[str] = "cli"
 #: The §5 loop-refusal hatch, named once and reused by the rendered message
 #: and the exit mapping.
 _LOOP_DETAIL: Final[str] = (
-    "the sync console entry cannot run inside a running event loop; "
-    "use `await emuctl.cli.amain(argv)` instead"
+    "the sync console entry cannot run inside a running event loop; use `await emuctl.cli.amain(argv)` instead"
 )
 
 

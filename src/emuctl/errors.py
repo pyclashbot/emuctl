@@ -58,6 +58,8 @@ class EmuctlError(Exception):
 
 
 class InvalidArgumentError(EmuctlError):
+    """Invalid caller argument. invalid_argument → exit 2."""
+
     error_code: ClassVar[str] = "invalid_argument"
     suggestion: ClassVar[str] = "Check the value of '{parameter}': {constraint}."
     payload: ClassVar[tuple[str, ...]] = ("parameter", "constraint")
@@ -69,6 +71,8 @@ class InvalidArgumentError(EmuctlError):
 
 
 class InvalidSerialError(InvalidArgumentError):
+    """Rejected transport serial. invalid_serial → exit 2."""
+
     error_code: ClassVar[str] = "invalid_serial"
     suggestion: ClassVar[str] = (
         "Use the canonical 'backend:key' form (e.g. 'adb:127.0.0.1:5555'); got '{serial}'."
@@ -81,6 +85,8 @@ class InvalidSerialError(InvalidArgumentError):
 
 
 class ExtrasMissingError(EmuctlError):
+    """Missing optional dependency. extras_missing → exit 3."""
+
     error_code: ClassVar[str] = "extras_missing"
     suggestion: ClassVar[str] = "Install the '{extra}' extra: pip install 'emuctl[{extra}]'."
     payload: ClassVar[tuple[str, ...]] = ("extra",)
@@ -91,6 +97,8 @@ class ExtrasMissingError(EmuctlError):
 
 
 class ExecutableNotFoundError(EmuctlError):
+    """Vendor binary not found. executable_not_found → exit 3."""
+
     error_code: ClassVar[str] = "executable_not_found"
     suggestion: ClassVar[str] = "Install '{tool}' and ensure it is on PATH."
     payload: ClassVar[tuple[str, ...]] = ("tool", "searched")
@@ -108,6 +116,8 @@ class ExecutableNotFoundError(EmuctlError):
 
 
 class ConfigError(EmuctlError):
+    """Unreadable or unsupported config layer. config → exit 3."""
+
     error_code: ClassVar[str] = "config"
     suggestion: ClassVar[str] = "Check config layer '{layer}' at '{path}': {reason}."
     payload: ClassVar[tuple[str, ...]] = ("layer", "path", "reason", "value")
@@ -129,6 +139,8 @@ class ConfigError(EmuctlError):
 
 
 class ConfigValidationError(ConfigError):
+    """Invalid config value. config_validation → exit 3."""
+
     error_code: ClassVar[str] = "config_validation"
     suggestion: ClassVar[str] = "Fix config value at '{path}' in layer '{layer}': expected {expected}."
     payload: ClassVar[tuple[str, ...]] = ("layer", "path", "value", "expected")
@@ -150,6 +162,8 @@ class ConfigValidationError(ConfigError):
 
 
 class OperationTimeoutError(EmuctlError):
+    """Deadline expiry. timeout → exit 7."""
+
     error_code: ClassVar[str] = "timeout"
     suggestion: ClassVar[str] = "Retry with a larger timeout for '{operation}'."
     payload: ClassVar[tuple[str, ...]] = ("operation", "deadline", "elapsed")
@@ -169,6 +183,8 @@ class OperationTimeoutError(EmuctlError):
 
 
 class VendorCommandError(EmuctlError):
+    """Vendor command failure. vendor_command_failed → exit 8."""
+
     error_code: ClassVar[str] = "vendor_command_failed"
     suggestion: ClassVar[str] = "Re-run the vendor command manually to reproduce; check device state."
     payload: ClassVar[tuple[str, ...]] = (
@@ -231,6 +247,8 @@ class AmbiguousInstanceError(EmuctlError):
 
 
 class DeviceStateError(EmuctlError):
+    """Transport/device state degradation. device_state → exit 8."""
+
     error_code: ClassVar[str] = "device_state"
     suggestion: ClassVar[str] = "Reconnect or reboot the device at '{serial}' (state: {state})."
     payload: ClassVar[tuple[str, ...]] = ("serial", "state")
@@ -242,6 +260,8 @@ class DeviceStateError(EmuctlError):
 
 
 class FeatureNotSupportedError(EmuctlError):
+    """Capability gate refusal. feature_not_supported → exit 5."""
+
     error_code: ClassVar[str] = "feature_not_supported"
     suggestion: ClassVar[str] = (
         "Query 'emuctl probe' for supported features; '{feature}' is not supported by this backend."
@@ -254,6 +274,8 @@ class FeatureNotSupportedError(EmuctlError):
 
 
 class BackendNotAvailableError(EmuctlError):
+    """Backend unavailable on this host/version. backend_not_available → exit 5."""
+
     error_code: ClassVar[str] = "backend_not_available"
     suggestion: ClassVar[str] = "Reason: {reason}."
     payload: ClassVar[tuple[str, ...]] = ("reason",)
@@ -264,6 +286,8 @@ class BackendNotAvailableError(EmuctlError):
 
 
 class BackendNotFoundError(EmuctlError):
+    """Unknown backend id. backend_not_found → exit 2."""
+
     error_code: ClassVar[str] = "backend_not_found"
     suggestion: ClassVar[str] = "Use a known backend id; got '{backend_id}'."
     payload: ClassVar[tuple[str, ...]] = ("backend_id",)
@@ -274,6 +298,8 @@ class BackendNotFoundError(EmuctlError):
 
 
 class EmulatorNotReadyError(EmuctlError):
+    """Restart readiness failure. not_ready → exit 6."""
+
     error_code: ClassVar[str] = "not_ready"
     suggestion: ClassVar[str] = "Restart and wait for readiness; phase '{reason}' did not complete."
     payload: ClassVar[tuple[str, ...]] = ("reason", "cause")
@@ -291,12 +317,16 @@ class EmulatorNotReadyError(EmuctlError):
 
 
 class ControllerClosedError(EmuctlError):
+    """Controller already closed. controller_closed → exit 6."""
+
     error_code: ClassVar[str] = "controller_closed"
     suggestion: ClassVar[str] = "The controller is closed; construct a new one with connect()."
     payload: ClassVar[tuple[str, ...]] = ()
 
 
 class SyncCallInsideEventLoopError(EmuctlError):
+    """Sync call made inside a running loop. sync_call_inside_loop → exit 2."""
+
     error_code: ClassVar[str] = "sync_call_inside_loop"
     suggestion: ClassVar[str] = "Use 'await emulator.aio.<op>()' inside a running event loop."
     payload: ClassVar[tuple[str, ...]] = ()

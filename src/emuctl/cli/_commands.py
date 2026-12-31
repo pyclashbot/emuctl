@@ -95,9 +95,7 @@ def _platform_map() -> dict[str, list[str]]:
     row: dict[str, list[str]] = {}
     for backend, spec in _registry.get_registry().items():
         row[backend.value] = (
-            sorted(platform.value for platform in spec.supported_platforms)
-            if spec is not None
-            else []
+            sorted(platform.value for platform in spec.supported_platforms) if spec is not None else []
         )
     return row
 
@@ -151,8 +149,7 @@ def _human_table(rows: Sequence[Mapping[str, Any]]) -> str:
             widths[index] = max(widths[index], len(value))
     lines = ["  ".join(title.ljust(widths[index]) for index, title in enumerate(header)).rstrip()]
     lines.extend(
-        "  ".join(value.ljust(widths[index]) for index, value in enumerate(cells)).rstrip()
-        for cells in body
+        "  ".join(value.ljust(widths[index]) for index, value in enumerate(cells)).rstrip() for cells in body
     )
     return "\n".join(lines)
 
@@ -205,8 +202,7 @@ def _human_probe(document: Mapping[str, Any]) -> str:
         "features:",
     ]
     lines.extend(
-        f"  {row['flag']}: {'present' if row['present'] else 'absent'}"
-        for row in document["features"]
+        f"  {row['flag']}: {'present' if row['present'] else 'absent'}" for row in document["features"]
     )
     return "\n".join(lines)
 
@@ -418,9 +414,7 @@ async def run(argv: Sequence[str] | None = None) -> int:
         parameter = getattr(param, "name", None)
         if not isinstance(parameter, str) or not parameter:
             parameter = "argv"
-        refusal = InvalidArgumentError(
-            parameter=parameter, constraint=sanitize(exc.format_message())
-        )
+        refusal = InvalidArgumentError(parameter=parameter, constraint=sanitize(exc.format_message()))
         emit_error(refusal)
         return _exit_for(refusal)
     except click.exceptions.ClickException as exc:

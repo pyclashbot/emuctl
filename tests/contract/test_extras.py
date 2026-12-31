@@ -74,12 +74,8 @@ def test_spec_table_extras_are_declared_extras() -> None:
     from emuctl.backends._registry import get_registry
 
     declared, _ = _requirements_by_extra()
-    named = {
-        spec.extra
-        for spec in get_registry().values()
-        if spec is not None and spec.extra is not None
-    }
-    assert named == {"memu", "bluestacks"}
+    named = {spec.extra for spec in get_registry().values() if spec is not None and spec.extra is not None}
+    assert named == {"memu", "bluestacks", "google-play"}
     assert named <= set(declared)
 
 
@@ -103,9 +99,7 @@ def test_base_dependency_is_the_pinned_anyio_floor() -> None:
     """§10(d): the anyio floor (>=4.10) is a base (markerless) dependency."""
     import importlib.metadata
 
-    unmarked = [
-        row.strip() for row in importlib.metadata.requires("emuctl") or [] if ";" not in row
-    ]
+    unmarked = [row.strip() for row in importlib.metadata.requires("emuctl") or [] if ";" not in row]
     row = [item for item in unmarked if item.startswith("anyio")]
     assert len(row) == 1
     assert ANYIO_SPEC_RE.match(row[0]) is not None, row[0]
