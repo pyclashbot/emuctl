@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import enum
+import logging
 from collections.abc import Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
@@ -18,6 +19,7 @@ __all__ = [
     "GooglePlayConfig",
     "BlueStacksSettings",
     "BlueStacksConfig",
+    "LogConfig",
     "EmuctlConfig",
     "CreateSpec",
     "ConfigSpec",
@@ -219,12 +221,30 @@ class CreateSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class LogConfig:
+    """CLI-surface logging destination (§4); the library itself configures no handlers."""
+
+    level: str = "warning"
+    file: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.level, str) or not self.level.strip():
+            raise _fail("log.level", self.level, "a stdlib logging level name")
+        level = self.level.strip().lower()
+        if level.upper() not in logging.getLevelNamesMapping():
+            raise _fail("log.level", self.level, "a stdlib logging level name")
+        object.__setattr__(self, "level", level)
+        object.__setattr__(self, "file", _check_str("log.file", self.file))
+
+
+@dataclass(frozen=True, slots=True)
 class EmuctlConfig:
     adb: AdbConfig = field(default_factory=AdbConfig)
     display: DisplayConfig = field(default_factory=DisplayConfig)
     google_play: GooglePlayConfig | None = None
     resources: ResourceConfig = field(default_factory=ResourceConfig)
     bluestacks: BlueStacksConfig | None = None
+    log: LogConfig = field(default_factory=LogConfig)
 
     def __post_init__(self) -> None:
         if not isinstance(self.adb, AdbConfig):
@@ -241,6 +261,8 @@ class EmuctlConfig:
             raise _fail("resources", type(self.resources).__name__, "a ResourceConfig")
         if self.bluestacks is not None and not isinstance(self.bluestacks, BlueStacksConfig):
             raise _fail("bluestacks", type(self.bluestacks).__name__, "a BlueStacksConfig or None")
+        if not isinstance(self.log, LogConfig):
+            raise _fail("log", type(self.log).__name__, "a LogConfig")
 
 
 def resolve_renderer(mode: RendererMode, backend: BackendId) -> RendererMode | None:

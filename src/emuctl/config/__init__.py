@@ -17,6 +17,7 @@ from emuctl.config.model import (
     DisplayConfig,
     EmuctlConfig,
     GooglePlayConfig,
+    LogConfig,
     RendererMode,
     ResourceConfig,
 )
@@ -28,6 +29,7 @@ __all__ = [
     "ResourceConfig",
     "AdbConfig",
     "GooglePlayConfig",
+    "LogConfig",
     "BlueStacksSettings",
     "BlueStacksConfig",
     "EmuctlConfig",
@@ -55,6 +57,8 @@ _LEAVES: Final[dict[str, _LeafKind]] = {
     "adb.path": "str",
     "adb.host": "str",
     "adb.port": "int",
+    "log.level": "level",
+    "log.file": "str",
     "google-play.install_dir": "str",
     "google-play.adb_path": "str",
     "google-play.device_serial": "str",
@@ -66,7 +70,9 @@ _LEAVES: Final[dict[str, _LeafKind]] = {
     "bluestacks.settings.high_fps": "bool",
 }
 
-_SECTIONS: Final[frozenset[str]] = frozenset({"display", "resources", "adb", "bluestacks", "google-play"})
+_SECTIONS: Final[frozenset[str]] = frozenset(
+    {"display", "resources", "adb", "bluestacks", "google-play", "log"}
+)
 
 _ENV_PREFIX: Final[str] = "EMUCTL_"
 _TRUE_TOKENS: Final[frozenset[str]] = frozenset({"true", "1"})
@@ -348,12 +354,17 @@ def _build_config(out: _Collector) -> EmuctlConfig:
                     high_fps=cast("bool | None", leaves.get("bluestacks.settings.high_fps")),
                 ),
             )
+        log = LogConfig(
+            level=cast(str, leaves.get("log.level", "warning")),
+            file=cast("str | None", leaves.get("log.file")),
+        )
         return EmuctlConfig(
             adb=adb,
             display=display,
             resources=resources,
             google_play=google_play,
             bluestacks=bluestacks,
+            log=log,
         )
     except ConfigValidationError as exc:
         exc.layer = out.layers.get(exc.path, "config")
