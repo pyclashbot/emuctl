@@ -17,12 +17,14 @@ import pytest
 from anyio.from_thread import BlockingPortal
 
 from emuctl._identification import BackendId, InstanceRef
+from emuctl._platforms import Platform, current_platform
 from emuctl._proc import ProcessExecutor
 from emuctl._sync import PORTAL_THREAD_NAME, EmulatorController, connect_sync
 from emuctl.config.model import CreateSpec, DisplayConfig, EmuctlConfig
 from emuctl.errors import (
     BackendNotAvailableError,
     ControllerClosedError,
+    ExtrasMissingError,
     FeatureNotSupportedError,
     InvalidArgumentError,
     SyncCallInsideEventLoopError,
@@ -514,13 +516,24 @@ def test_keyboard_interrupt_abandons_and_facade_stays_usable(monkeypatch: Any) -
         (123, InvalidArgumentError),
         ("nope:key", InvalidArgumentError),
         ("avd:whatever", BackendNotAvailableError),
-        ("memu:pkg", BackendNotAvailableError),
+        ("avd:again", BackendNotAvailableError),
     ],
 )
 def test_connect_sync_refusals_raise_pre_portal_thread_free(target: Any, expected: type[BaseException]) -> None:
     before = _thread_names()
     with pytest.raises(expected):
         connect_sync(target)
+    _wait_for_no_controller_threads(before)
+
+
+def test_connect_sync_memu_refusal_is_platform_aware(monkeypatch: pytest.MonkeyPatch) -> None:
+    from emuctl.backends import _registry
+
+    monkeypatch.setattr(_registry, "_dep_available", lambda name: False)
+    expected = ExtrasMissingError if current_platform() is Platform.WINDOWS else BackendNotAvailableError
+    before = _thread_names()
+    with pytest.raises(expected):
+        connect_sync("memu:pkg")
     _wait_for_no_controller_threads(before)
 
 

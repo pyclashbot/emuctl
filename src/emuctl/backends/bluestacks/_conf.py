@@ -129,10 +129,10 @@ _UNTRANSLATABLE_CANONICAL: Final[frozenset[str]] = frozenset(
 )
 
 #: Config sections whose CANONICAL leaves belong to other backends/selection
-#: (not Air's translation table): a leaf under one deploys the gate. Under
-#: ``display``/``resources`` the vocabulary is fully known here, so an
+#: (not the BlueStacks translation table): a leaf under one deploys the gate.
+#: Under ``display``/``resources`` the vocabulary is fully known here, so an
 #: unknown sub-leaf there stays caller misuse.
-_FOREIGN_SECTIONS: Final[frozenset[str]] = frozenset({"adb", "bluestacks", "memu", "google-play", "avd"})
+_FOREIGN_SECTIONS: Final[frozenset[str]] = frozenset({"adb", "bluestacks", "memu", "google-play", "avd", "log"})
 
 
 def _fail(path: str, value: object, expected: str) -> ConfigValidationError:

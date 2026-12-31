@@ -21,13 +21,20 @@ ADB_MODULE = "emuctl.backends.adb"
 #: Backends with reserved ids but no registry row: selecting one refuses and no
 #: adapter module may ever load.
 REMOVED_MODULES = (
-    "emuctl.backends.memu",
-    "emuctl.backends.bluestacks.bs5",
     "emuctl.backends.avd",
     "pymemuc",
 )
 
 NEVER_IMPORT = (ADB_MODULE, *REMOVED_MODULES)
+
+CONFORMANCE_ROWS = [
+    (BackendId.ADB, True),
+    (BackendId.MEMU, True),
+    (BackendId.BLUESTACKS, True),
+    (BackendId.BLUESTACKS_AIR, True),
+    (BackendId.GOOGLE_PLAY, True),
+    (BackendId.AVD, False),
+]
 
 
 @pytest.fixture
@@ -74,12 +81,48 @@ def test_pinned_backend_ids_survive_trimming() -> None:
     }
 
 
-def test_registry_has_the_adb_bluestacks_air_and_google_play_rows(reg: Any) -> None:
+def test_registry_has_the_implemented_rows(reg: Any) -> None:
     registry = reg.get_registry()
-    assert set(registry) == {BackendId.ADB, BackendId.BLUESTACKS_AIR, BackendId.GOOGLE_PLAY}
+    assert set(registry) == {
+        BackendId.ADB,
+        BackendId.MEMU,
+        BackendId.BLUESTACKS,
+        BackendId.BLUESTACKS_AIR,
+        BackendId.GOOGLE_PLAY,
+        BackendId.AVD,
+    }
     assert isinstance(registry[BackendId.ADB], reg.BackendSpec)
+    assert isinstance(registry[BackendId.MEMU], reg.BackendSpec)
+    assert isinstance(registry[BackendId.BLUESTACKS], reg.BackendSpec)
     assert isinstance(registry[BackendId.BLUESTACKS_AIR], reg.BackendSpec)
     assert isinstance(registry[BackendId.GOOGLE_PLAY], reg.BackendSpec)
+
+
+def test_memu_spec_is_pinned(reg: Any) -> None:
+    spec = reg.get_registry()[BackendId.MEMU]
+    assert spec.backend is BackendId.MEMU
+    assert spec.extra == "memu"
+    assert spec.module == "emuctl.backends.memu"
+    assert spec.adapter_attr == "MemuController"
+    assert spec.supported_platforms == frozenset({Platform.WINDOWS})
+    assert spec.dep_modules == ("pymemuc",)
+    assert spec.legacy is True
+    assert spec.description.strip() != ""
+    assert spec.key_semantics.strip() != ""
+    assert callable(spec.validate_key)
+
+
+def test_bluestacks5_spec_is_pinned(reg: Any) -> None:
+    spec = reg.get_registry()[BackendId.BLUESTACKS]
+    assert spec.backend is BackendId.BLUESTACKS
+    assert spec.extra == "bluestacks"
+    assert spec.module == "emuctl.backends.bluestacks.bs5"
+    assert spec.adapter_attr == "BlueStacks5Controller"
+    assert spec.supported_platforms == frozenset({Platform.WINDOWS})
+    assert spec.dep_modules == ()
+    assert spec.description.strip() != ""
+    assert spec.key_semantics.strip() != ""
+    assert callable(spec.validate_key)
 
 
 def test_bluestacks_air_spec_is_pinned(reg: Any) -> None:
@@ -141,14 +184,7 @@ def test_refusal_unknown_id_first(reg: Any, no_backend_imports: None) -> None:
     assert [name for name in NEVER_IMPORT if name in sys.modules] == []
 
 
-@pytest.mark.parametrize(
-    "backend",
-    [
-        BackendId.MEMU,
-        BackendId.BLUESTACKS,
-        BackendId.AVD,
-    ],
-)
+@pytest.mark.parametrize("backend", [BackendId.AVD])
 def test_removed_backends_refuse_cleanly(reg: Any, backend: BackendId, no_backend_imports: None) -> None:
     with pytest.raises(BackendNotAvailableError) as excinfo:
         reg.resolve_backend(backend)
@@ -165,7 +201,7 @@ def test_available_backends_is_adb_only_without_vendor_deps(
     monkeypatch.setattr(reg, "_dep_available", lambda name: False)
     expected = [BackendId.ADB]
     if platform is Platform.WINDOWS:
-        expected.append(BackendId.GOOGLE_PLAY)
+        expected.extend([BackendId.BLUESTACKS, BackendId.GOOGLE_PLAY])
     if platform is Platform.MACOS:
         expected.append(BackendId.BLUESTACKS_AIR)
     assert [spec.backend for spec in reg.available_backends()] == expected
@@ -181,8 +217,10 @@ def test_available_backends_includes_bluestacks_air_on_macos(reg: Any, monkeypat
 
 def test_available_backends_includes_google_play_on_windows(reg: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(reg, "current_platform", lambda: Platform.WINDOWS)
+    monkeypatch.setattr(reg, "_dep_available", lambda name: False)
     assert [spec.backend for spec in reg.available_backends()] == [
         BackendId.ADB,
+        BackendId.BLUESTACKS,
         BackendId.GOOGLE_PLAY,
     ]
 
@@ -312,9 +350,37 @@ def test_bluestacks_air_key_rule_accepts_vm_names(reg: Any, key: str) -> None:
     assert spec.validate_key(key) is None
 
 
+@pytest.mark.parametrize("key", ["pyclashbot-136", "My VM 2", "memu vm"])
+def test_memu_key_rule_accepts_vm_names(reg: Any, key: str) -> None:
+    spec = reg.get_registry()[BackendId.MEMU]
+    assert spec.validate_key(key) is None
+
+
+@pytest.mark.parametrize("key", ["pyclashbot-136", "My VM 2", "BlueStacks 5"])
+def test_bluestacks5_key_rule_accepts_vm_names(reg: Any, key: str) -> None:
+    spec = reg.get_registry()[BackendId.BLUESTACKS]
+    assert spec.validate_key(key) is None
+
+
 @pytest.mark.parametrize("key", ["", "   ", "has\nnewline", "has\rcarriage"])
 def test_bluestacks_air_key_rule_rejects(reg: Any, key: str) -> None:
     spec = reg.get_registry()[BackendId.BLUESTACKS_AIR]
+    with pytest.raises(InvalidArgumentError) as excinfo:
+        spec.validate_key(key)
+    assert excinfo.value.parameter == "key"
+
+
+@pytest.mark.parametrize("key", ["", "   ", "has\nnewline", "has\rcarriage"])
+def test_memu_key_rule_rejects(reg: Any, key: str) -> None:
+    spec = reg.get_registry()[BackendId.MEMU]
+    with pytest.raises(InvalidArgumentError) as excinfo:
+        spec.validate_key(key)
+    assert excinfo.value.parameter == "key"
+
+
+@pytest.mark.parametrize("key", ["", "   ", "has\nnewline", "has\rcarriage"])
+def test_bluestacks5_key_rule_rejects(reg: Any, key: str) -> None:
+    spec = reg.get_registry()[BackendId.BLUESTACKS]
     with pytest.raises(InvalidArgumentError) as excinfo:
         spec.validate_key(key)
     assert excinfo.value.parameter == "key"
@@ -360,3 +426,40 @@ def test_spec_row_conformance_google_play(reg: Any, monkeypatch: pytest.MonkeyPa
     module = sys.modules[spec.module]
     assert callable(getattr(module, "list_instances", None))
     assert callable(getattr(module, "get_instance", None))
+
+
+def test_spec_row_conformance_memu(reg: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    spec = reg.get_registry()[BackendId.MEMU]
+    monkeypatch.setattr(reg, "current_platform", lambda: Platform.WINDOWS)
+    monkeypatch.setattr(reg, "_dep_available", lambda name: True)
+    adapter = reg.load_adapter(spec)
+    assert isinstance(adapter, type) and issubclass(adapter, AsyncEmulatorController)
+    module = sys.modules[spec.module]
+    assert callable(getattr(module, "list_instances", None))
+    assert callable(getattr(module, "get_instance", None))
+
+
+def test_spec_row_conformance_bluestacks5(reg: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    spec = reg.get_registry()[BackendId.BLUESTACKS]
+    monkeypatch.setattr(reg, "current_platform", lambda: Platform.WINDOWS)
+    adapter = reg.load_adapter(spec)
+    assert isinstance(adapter, type) and issubclass(adapter, AsyncEmulatorController)
+    module = sys.modules[spec.module]
+    assert callable(getattr(module, "list_instances", None))
+    assert callable(getattr(module, "get_instance", None))
+
+
+def test_legacy_memu_is_never_offered_before_non_legacy_backends(
+    reg: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(reg, "current_platform", lambda: Platform.WINDOWS)
+    monkeypatch.setattr(reg, "_dep_available", lambda name: True)
+    specs = reg.available_backends()
+    assert [spec.backend for spec in specs] == [
+        BackendId.ADB,
+        BackendId.BLUESTACKS,
+        BackendId.GOOGLE_PLAY,
+        BackendId.MEMU,
+    ]
+    assert specs[-1].legacy is True
+    assert all(spec.legacy is False for spec in specs[:-1])

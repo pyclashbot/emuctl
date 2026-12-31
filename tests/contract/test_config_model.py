@@ -13,6 +13,8 @@ from emuctl.config.model import (
     DisplayConfig,
     EmuctlConfig,
     GooglePlayConfig,
+    MemuConfig,
+    MemuSettings,
     RendererMode,
     ResourceConfig,
     ensure_config_supported,
@@ -49,6 +51,9 @@ def test_defaults_and_frozen_slots() -> None:
         lambda: BlueStacksConfig(adb_server_port=0),
         lambda: BlueStacksConfig(adb_server_port=65536),
         lambda: BlueStacksSettings(vsync="yes"),  # ty: ignore[invalid-argument-type]
+        lambda: MemuSettings(scale_percent=0),
+        lambda: MemuSettings(scale_percent=101),
+        lambda: MemuSettings(hide_toolbar="yes"),  # ty: ignore[invalid-argument-type]
         lambda: AdbConfig(port=0),
         lambda: AdbConfig(port=65536),
         lambda: AdbConfig(host="   "),
@@ -91,18 +96,24 @@ def test_google_play_defaults() -> None:
             EmuctlConfig(bluestacks=BlueStacksConfig(settings=BlueStacksSettings(vsync=True))),
             "[bluestacks.settings]",
         ),
+        (
+            EmuctlConfig(memu=MemuConfig(settings=MemuSettings(hide_toolbar=True))),
+            "[memu.settings]",
+        ),
     ],
 )
-def test_gate_requires_configure_for_resources_and_bluestacks_settings(cfg: EmuctlConfig, section: str) -> None:
+def test_gate_requires_configure_for_resources_and_vendor_settings(cfg: EmuctlConfig, section: str) -> None:
     with pytest.raises(FeatureNotSupportedError) as excinfo:
         ensure_config_supported(cfg, frozenset())
     assert section in (excinfo.value.detail or "")
     assert ensure_config_supported(cfg, frozenset({"configure"})) is None
 
 
-def test_renderer_auto_resolves_to_bluestacks_air_vulkan() -> None:
+def test_renderer_auto_resolves_to_backend_vendor_default() -> None:
     assert resolve_renderer(RendererMode.AUTO, BackendId.BLUESTACKS_AIR) is RendererMode.VULKAN
     assert resolve_renderer(RendererMode.OPENGL, BackendId.BLUESTACKS_AIR) is RendererMode.OPENGL
+    assert resolve_renderer(RendererMode.AUTO, BackendId.MEMU) is RendererMode.DIRECTX
+    assert resolve_renderer(RendererMode.OPENGL, BackendId.MEMU) is RendererMode.OPENGL
     assert resolve_renderer(RendererMode.AUTO, BackendId.ADB) is None
 
 

@@ -126,8 +126,11 @@ def test_discover_default_order_is_by_backend_id(windows_host: Any) -> None:
     # Default discovery walks the registry: ADB + BlueStacks Air + Google Play shipped here.
     assert [status.backend for status in report.backends] == [
         BackendId.ADB,
+        BackendId.AVD,
+        BackendId.BLUESTACKS,
         BackendId.BLUESTACKS_AIR,
         BackendId.GOOGLE_PLAY,
+        BackendId.MEMU,
     ]
     assert report.offline is True
 
@@ -224,11 +227,10 @@ def test_discover_online_adb_rows(windows_host: Any, monkeypatch: pytest.MonkeyP
 
 
 def test_discover_removed_rows_are_not_implemented(macos_host: Any) -> None:
-    report = asyncio.run(discover([BackendId.ADB, BackendId.MEMU, BackendId.BLUESTACKS], offline=True))
+    report = asyncio.run(discover([BackendId.ADB, BackendId.AVD], offline=True))
     by_id = {status.backend: status for status in report.backends}
     assert by_id[BackendId.ADB].reason == "offline"
-    assert by_id[BackendId.MEMU].reason == "not-implemented-this-version"
-    assert by_id[BackendId.BLUESTACKS].reason == "not-implemented-this-version"
+    assert by_id[BackendId.AVD].reason == "not-implemented-this-version"
 
 
 def test_discover_convention_violation_is_adapter_unavailable(
@@ -257,11 +259,11 @@ def test_discover_convention_violation_is_adapter_unavailable(
 
 def test_discover_isolation_adb_keeps_working(windows_host: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     _install_fake_module(monkeypatch, "emuctl.backends.adb", "AdbController", instances=(_adb_record(),))
-    report = asyncio.run(discover([BackendId.ADB, BackendId.MEMU]))
+    report = asyncio.run(discover([BackendId.ADB, BackendId.AVD]))
     by_id = {status.backend: status for status in report.backends}
     assert by_id[BackendId.ADB].available is True
     assert by_id[BackendId.ADB].instances == (_adb_record(),)
-    assert by_id[BackendId.MEMU].reason == "not-implemented-this-version"
+    assert by_id[BackendId.AVD].reason == "not-implemented-this-version"
 
 
 def test_discover_report_is_json_safe(windows_host: Any, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -295,7 +297,7 @@ def test_connect_rejects_non_string_targets() -> None:
 
 def test_connect_refusal_not_implemented() -> None:
     with pytest.raises(BackendNotAvailableError) as excinfo:
-        asyncio.run(connect("memu:pyclashbot-136"))
+        asyncio.run(connect("avd:anything"))
     assert excinfo.value.reason == "not-implemented-this-version"
 
 
@@ -311,6 +313,7 @@ def test_connect_refusal_removed_backend() -> None:
         (Platform.LINUX, "google-play:anything", BackendNotAvailableError),
         (Platform.MACOS, "memu:pyclashbot-136", BackendNotAvailableError),
         (Platform.WINDOWS, "bluestacks-air:any", BackendNotAvailableError),
+        (Platform.MACOS, "bluestacks:any", BackendNotAvailableError),
         (Platform.LINUX, "adb:has space", InvalidSerialError),
         (Platform.LINUX, "emulator-5554", InvalidArgumentError),
     ],

@@ -57,6 +57,7 @@ class BackendSpec:
     description: str
     key_semantics: str
     validate_key: Callable[[str], None]
+    legacy: bool = False
 
 
 _SPEC_TABLE: Final[dict[BackendId, BackendSpec | None]] = {
@@ -73,6 +74,41 @@ _SPEC_TABLE: Final[dict[BackendId, BackendSpec | None]] = {
             "(e.g. '127.0.0.1:5555', 'emulator-5554'); positional, never referential."
         ),
         validate_key=validate_serial,
+    ),
+    BackendId.MEMU: BackendSpec(
+        backend=BackendId.MEMU,
+        extra="memu",
+        module="emuctl.backends.memu",
+        adapter_attr="MemuController",
+        supported_platforms=frozenset({Platform.WINDOWS}),
+        dep_modules=("pymemuc",),
+        description=(
+            "MEmu legacy emulator driven through memuc (Windows only; not the default; "
+            "'pymemuc' ships with the [memu] extra)."
+        ),
+        key_semantics=(
+            "MEmu VM name as shown by memuc (e.g. 'pyclashbot-136'); referential — "
+            "survives stop/start and reboots."
+        ),
+        validate_key=_validate_vm_name,
+        legacy=True,
+    ),
+    BackendId.BLUESTACKS: BackendSpec(
+        backend=BackendId.BLUESTACKS,
+        extra="bluestacks",
+        module="emuctl.backends.bluestacks.bs5",
+        adapter_attr="BlueStacks5Controller",
+        supported_platforms=frozenset({Platform.WINDOWS}),
+        dep_modules=(),
+        description=(
+            "BlueStacks 5 on Windows (HD-Player with Multi-Instance Manager; "
+            "private ADB server on 127.0.0.1:5041)."
+        ),
+        key_semantics=(
+            "BlueStacks 5 instance display name from the Multi-Instance Manager "
+            "(or bluestacks.conf display_name); referential."
+        ),
+        validate_key=_validate_vm_name,
     ),
     BackendId.BLUESTACKS_AIR: BackendSpec(
         backend=BackendId.BLUESTACKS_AIR,
@@ -108,6 +144,7 @@ _SPEC_TABLE: Final[dict[BackendId, BackendSpec | None]] = {
         ),
         validate_key=validate_serial,
     ),
+    BackendId.AVD: None,
 }
 
 
@@ -131,7 +168,7 @@ def available_backends() -> list[BackendSpec]:
         and host in spec.supported_platforms
         and all(_dep_available(dep) for dep in spec.dep_modules)
     ]
-    return sorted(usable, key=lambda spec: spec.backend.value)
+    return sorted(usable, key=lambda spec: (spec.legacy, spec.backend.value))
 
 
 def resolve_backend(backend: BackendId | str) -> BackendSpec:

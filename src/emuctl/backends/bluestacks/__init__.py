@@ -1,1 +1,1 @@
-"""BlueStacks family package (air + family-private helpers)."""
+"""BlueStacks family package (air + bs5 + family-private helpers)."""

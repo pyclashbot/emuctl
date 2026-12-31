@@ -17,6 +17,9 @@ from emuctl.config.model import (
     DisplayConfig,
     EmuctlConfig,
     GooglePlayConfig,
+    LogConfig,
+    MemuConfig,
+    MemuSettings,
     RendererMode,
     ResourceConfig,
 )
@@ -28,8 +31,11 @@ __all__ = [
     "ResourceConfig",
     "AdbConfig",
     "GooglePlayConfig",
+    "LogConfig",
     "BlueStacksSettings",
     "BlueStacksConfig",
+    "MemuSettings",
+    "MemuConfig",
     "EmuctlConfig",
     "ConfigSpec",
     "CreateSpec",
@@ -55,9 +61,18 @@ _LEAVES: Final[dict[str, _LeafKind]] = {
     "adb.path": "str",
     "adb.host": "str",
     "adb.port": "int",
+    "log.level": "level",
+    "log.file": "str",
     "google-play.install_dir": "str",
     "google-play.adb_path": "str",
     "google-play.device_serial": "str",
+    "memu.memuc_path": "str",
+    "memu.vm_name": "str",
+    "memu.settings.hide_toolbar": "bool",
+    "memu.settings.turbo": "bool",
+    "memu.settings.audio": "bool",
+    "memu.settings.window_mode": "str",
+    "memu.settings.scale_percent": "int",
     "bluestacks.adb_server_port": "int",
     "bluestacks.install_dir": "str",
     "bluestacks.conf_path": "str",
@@ -66,7 +81,9 @@ _LEAVES: Final[dict[str, _LeafKind]] = {
     "bluestacks.settings.high_fps": "bool",
 }
 
-_SECTIONS: Final[frozenset[str]] = frozenset({"display", "resources", "adb", "bluestacks", "google-play"})
+_SECTIONS: Final[frozenset[str]] = frozenset(
+    {"display", "resources", "adb", "memu", "bluestacks", "google-play", "log"}
+)
 
 _ENV_PREFIX: Final[str] = "EMUCTL_"
 _TRUE_TOKENS: Final[frozenset[str]] = frozenset({"true", "1"})
@@ -247,7 +264,7 @@ def _walk_mapping(out: _Collector, data: Mapping[str, object], *, layer: str, pr
             continue
         if prefix == "" and key in _SECTIONS and not isinstance(value, Mapping):
             raise ConfigValidationError(layer=layer, path=path, value=_shown(value), expected="a table")
-        if prefix == "bluestacks" and key == "settings" and not isinstance(value, Mapping):
+        if prefix in {"bluestacks", "memu"} and key == "settings" and not isinstance(value, Mapping):
             raise ConfigValidationError(layer=layer, path=path, value=_shown(value), expected="a table")
         if isinstance(value, Mapping):
             _walk_mapping(out, value, layer=layer, prefix=path)
@@ -348,12 +365,31 @@ def _build_config(out: _Collector) -> EmuctlConfig:
                     high_fps=cast("bool | None", leaves.get("bluestacks.settings.high_fps")),
                 ),
             )
+        memu: MemuConfig | None = None
+        if any(key.startswith("memu.") for key in leaves):
+            memu = MemuConfig(
+                memuc_path=cast("str | None", leaves.get("memu.memuc_path")),
+                vm_name=cast("str | None", leaves.get("memu.vm_name")),
+                settings=MemuSettings(
+                    hide_toolbar=cast("bool | None", leaves.get("memu.settings.hide_toolbar")),
+                    turbo=cast("bool | None", leaves.get("memu.settings.turbo")),
+                    audio=cast("bool | None", leaves.get("memu.settings.audio")),
+                    window_mode=cast("str | None", leaves.get("memu.settings.window_mode")),
+                    scale_percent=cast("int | None", leaves.get("memu.settings.scale_percent")),
+                ),
+            )
+        log = LogConfig(
+            level=cast(str, leaves.get("log.level", "warning")),
+            file=cast("str | None", leaves.get("log.file")),
+        )
         return EmuctlConfig(
             adb=adb,
             display=display,
             resources=resources,
             google_play=google_play,
             bluestacks=bluestacks,
+            memu=memu,
+            log=log,
         )
     except ConfigValidationError as exc:
         exc.layer = out.layers.get(exc.path, "config")

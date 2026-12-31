@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import enum
+import logging
 from collections.abc import Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
@@ -18,6 +19,9 @@ __all__ = [
     "GooglePlayConfig",
     "BlueStacksSettings",
     "BlueStacksConfig",
+    "MemuSettings",
+    "MemuConfig",
+    "LogConfig",
     "EmuctlConfig",
     "CreateSpec",
     "ConfigSpec",
@@ -203,6 +207,43 @@ class BlueStacksConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class MemuSettings:
+    """MEmu tweakable settings (applied at configure-time)."""
+
+    hide_toolbar: bool | None = None
+    turbo: bool | None = None
+    audio: bool | None = None
+    window_mode: str | None = None
+    scale_percent: int | None = None
+
+    def __post_init__(self) -> None:
+        _check_bool("memu.settings.hide_toolbar", self.hide_toolbar)
+        _check_bool("memu.settings.turbo", self.turbo)
+        _check_bool("memu.settings.audio", self.audio)
+        object.__setattr__(
+            self,
+            "window_mode",
+            _check_str("memu.settings.window_mode", self.window_mode),
+        )
+        _check_int("memu.settings.scale_percent", self.scale_percent, minimum=1, maximum=100)
+
+
+@dataclass(frozen=True, slots=True)
+class MemuConfig:
+    """MEmu backend selection (paths/names) + settings."""
+
+    memuc_path: str | None = None
+    vm_name: str | None = None
+    settings: MemuSettings = field(default_factory=MemuSettings)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "memuc_path", _check_str("memu.memuc_path", self.memuc_path))
+        object.__setattr__(self, "vm_name", _check_str("memu.vm_name", self.vm_name, strip=True))
+        if not isinstance(self.settings, MemuSettings):
+            raise _fail("memu.settings", type(self.settings).__name__, "a MemuSettings")
+
+
+@dataclass(frozen=True, slots=True)
 class CreateSpec:
     name: str
     android_version: str | None = None
@@ -219,12 +260,31 @@ class CreateSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class LogConfig:
+    """CLI-surface logging destination (§4); the library itself configures no handlers."""
+
+    level: str = "warning"
+    file: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.level, str) or not self.level.strip():
+            raise _fail("log.level", self.level, "a stdlib logging level name")
+        level = self.level.strip().lower()
+        if level.upper() not in logging.getLevelNamesMapping():
+            raise _fail("log.level", self.level, "a stdlib logging level name")
+        object.__setattr__(self, "level", level)
+        object.__setattr__(self, "file", _check_str("log.file", self.file))
+
+
+@dataclass(frozen=True, slots=True)
 class EmuctlConfig:
     adb: AdbConfig = field(default_factory=AdbConfig)
     display: DisplayConfig = field(default_factory=DisplayConfig)
     google_play: GooglePlayConfig | None = None
     resources: ResourceConfig = field(default_factory=ResourceConfig)
     bluestacks: BlueStacksConfig | None = None
+    memu: MemuConfig | None = None
+    log: LogConfig = field(default_factory=LogConfig)
 
     def __post_init__(self) -> None:
         if not isinstance(self.adb, AdbConfig):
@@ -241,12 +301,20 @@ class EmuctlConfig:
             raise _fail("resources", type(self.resources).__name__, "a ResourceConfig")
         if self.bluestacks is not None and not isinstance(self.bluestacks, BlueStacksConfig):
             raise _fail("bluestacks", type(self.bluestacks).__name__, "a BlueStacksConfig or None")
+        if self.memu is not None and not isinstance(self.memu, MemuConfig):
+            raise _fail("memu", type(self.memu).__name__, "a MemuConfig or None")
+        if not isinstance(self.log, LogConfig):
+            raise _fail("log", type(self.log).__name__, "a LogConfig")
 
 
 def resolve_renderer(mode: RendererMode, backend: BackendId) -> RendererMode | None:
     """Resolve ``AUTO`` to the backend's vendor default; concrete modes pass."""
     if mode is not RendererMode.AUTO:
         return mode
+    if backend is BackendId.MEMU:
+        return RendererMode.DIRECTX
+    if backend is BackendId.BLUESTACKS:
+        return RendererMode.DIRECTX
     if backend is BackendId.BLUESTACKS_AIR:
         return RendererMode.VULKAN
     return None
@@ -263,6 +331,8 @@ def ensure_config_supported(cfg: EmuctlConfig, features: AbstractSet[object]) ->
         offenders.append("[resources]")
     if cfg.bluestacks is not None and cfg.bluestacks.settings != BlueStacksSettings():
         offenders.append("[bluestacks.settings]")
+    if cfg.memu is not None and cfg.memu.settings != MemuSettings():
+        offenders.append("[memu.settings]")
     if offenders:
         joined = " ".join(offenders)
         raise FeatureNotSupportedError(

@@ -15,6 +15,7 @@ from emuctl._identification import BackendId, InstanceRecord, InstanceRef  # noq
 from emuctl._platforms import Platform, current_platform  # noqa: E402
 from emuctl._serials import is_valid_serial, validate_serial  # noqa: E402
 from emuctl._sync import EmulatorController, connect_sync  # noqa: E402
+from emuctl._vendor_adb import AdbTransport, resolve_vendor_adb  # noqa: E402
 from emuctl.config import (  # noqa: E402
     SCHEMA_VERSION,
     AdbConfig,
@@ -72,6 +73,7 @@ __all__: list[str] = [
     "APP_TIMEOUT",
     "AdbConfig",
     "AdbController",
+    "AdbTransport",
     "AmbiguousInstanceError",
     "AsyncEmulatorController",
     "BackendId",
@@ -126,5 +128,6 @@ __all__: list[str] = [
     "png_dimensions",
     "resolve_config",
     "resolve_error_code",
+    "resolve_vendor_adb",
     "validate_serial",
 ]
