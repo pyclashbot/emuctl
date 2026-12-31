@@ -29,7 +29,8 @@ Before 1.0, a minor release may contain breaking changes; those are called out b
   (21503..22493) so ephemeral loopback ports are never mistaken for MEmu.
 
 - BlueStacks 5 backend adapter (`bluestacks:<instance>`): Windows lifecycle, configuration, and discovery through the BlueStacks conf store.
-- MEmu backend adapter (`memu:<vm-name>`): memuc lifecycle, creation, configuration, and discovery on Windows.
+- MEmu backend adapter (`memu:<vm-name>`): memuc lifecycle, creation, configuration, and discovery on Windows. MEmu is legacy and not offered as the default backend; capture and input use raw ADB at `127.0.0.1:21503 + 10 * index`.
+- Optional Click CLI (`emuctl[cli]`, console script `emuctl`): `list`, `probe`, `screenshot`, `click`, `swipe`, `key`, `text`, `app start|installed`, `start`, `stop`, `restart`, `configure`, and `version`; the library works without Click installed.
 
 ### Fixed
 
