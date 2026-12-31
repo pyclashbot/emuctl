@@ -106,6 +106,7 @@ def test_memu_spec_is_pinned(reg: Any) -> None:
     assert spec.adapter_attr == "MemuController"
     assert spec.supported_platforms == frozenset({Platform.WINDOWS})
     assert spec.dep_modules == ("pymemuc",)
+    assert spec.legacy is True
     assert spec.description.strip() != ""
     assert spec.key_semantics.strip() != ""
     assert callable(spec.validate_key)
@@ -446,3 +447,19 @@ def test_spec_row_conformance_bluestacks5(reg: Any, monkeypatch: pytest.MonkeyPa
     module = sys.modules[spec.module]
     assert callable(getattr(module, "list_instances", None))
     assert callable(getattr(module, "get_instance", None))
+
+
+def test_legacy_memu_is_never_offered_before_non_legacy_backends(
+    reg: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(reg, "current_platform", lambda: Platform.WINDOWS)
+    monkeypatch.setattr(reg, "_dep_available", lambda name: True)
+    specs = reg.available_backends()
+    assert [spec.backend for spec in specs] == [
+        BackendId.ADB,
+        BackendId.BLUESTACKS,
+        BackendId.GOOGLE_PLAY,
+        BackendId.MEMU,
+    ]
+    assert specs[-1].legacy is True
+    assert all(spec.legacy is False for spec in specs[:-1])

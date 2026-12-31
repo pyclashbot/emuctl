@@ -713,6 +713,7 @@ def test_a_real_closed_pipe_closes_cleanly() -> None:
     )
     assert child.stdout is not None
     child.stdout.close()  # the reader is gone before the writer writes
+    child.stdout = None  # prevent Windows' communicate reader thread reading a closed pipe
     _, stderr = child.communicate()
     if _SIGPIPE is None:  # pragma: no cover - Windows branch
         assert child.returncode == 141, child.returncode

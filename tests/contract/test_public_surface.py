@@ -208,7 +208,7 @@ def test_import_pulls_no_backends_then_connect_loads_adapters() -> None:
         ("foo:bar", InvalidArgumentError),  # unknown head
         ("adb:", InvalidArgumentError),  # empty key
         (123, InvalidArgumentError),  # non-string non-ref
-        ("bluestacks:any", BackendNotAvailableError),  # spec None
+        ("avd:any", BackendNotAvailableError),  # spec None
     ],
 )
 def test_connect_refusals_raise_at_construction(target: Any, exception: type[Exception]) -> None:

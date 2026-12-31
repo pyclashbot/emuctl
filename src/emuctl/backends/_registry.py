@@ -57,6 +57,7 @@ class BackendSpec:
     description: str
     key_semantics: str
     validate_key: Callable[[str], None]
+    legacy: bool = False
 
 
 _SPEC_TABLE: Final[dict[BackendId, BackendSpec | None]] = {
@@ -82,13 +83,15 @@ _SPEC_TABLE: Final[dict[BackendId, BackendSpec | None]] = {
         supported_platforms=frozenset({Platform.WINDOWS}),
         dep_modules=("pymemuc",),
         description=(
-            "MEmu emulator driven through memuc (Windows only; 'pymemuc' ships with the [memu] extra)."
+            "MEmu legacy emulator driven through memuc (Windows only; not the default; "
+            "'pymemuc' ships with the [memu] extra)."
         ),
         key_semantics=(
             "MEmu VM name as shown by memuc (e.g. 'pyclashbot-136'); referential — "
             "survives stop/start and reboots."
         ),
         validate_key=_validate_vm_name,
+        legacy=True,
     ),
     BackendId.BLUESTACKS: BackendSpec(
         backend=BackendId.BLUESTACKS,
@@ -165,7 +168,7 @@ def available_backends() -> list[BackendSpec]:
         and host in spec.supported_platforms
         and all(_dep_available(dep) for dep in spec.dep_modules)
     ]
-    return sorted(usable, key=lambda spec: spec.backend.value)
+    return sorted(usable, key=lambda spec: (spec.legacy, spec.backend.value))
 
 
 def resolve_backend(backend: BackendId | str) -> BackendSpec:

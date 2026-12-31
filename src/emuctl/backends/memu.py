@@ -136,8 +136,10 @@ from emuctl._adb import _stderr_excerpt
 from emuctl._identification import BackendId, InstanceRecord, InstanceRef
 from emuctl._proc import ProcessExecutor, ProcessResult
 from emuctl._proc import _validate_argv as _require_argv
+from emuctl._vendor_adb import resolve_vendor_adb
 from emuctl.backends._registry import _validate_vm_name
 from emuctl.config.model import (
+    AdbConfig,
     ConfigSpec,
     CreateSpec,
     EmuctlConfig,
@@ -178,6 +180,9 @@ T = TypeVar("T")
 
 #: Pinned v0 default image (§4: None version ⇒ MEmu "136" / Android 13).
 _DEFAULT_ANDROID_VERSION: Final[str] = "136"
+
+#: Minimum supported guest API level (Android 12L / API 32) for MEmu legacy.
+_GUEST_API_MIN: Final[int] = 32
 
 #: ``memuc start``'s headless boot flag (pymemuc/_control.py:49-50).
 _HEADLESS_FLAG: Final[str] = "-b"
@@ -619,6 +624,7 @@ class MemuController(_AdbMiddleLayer):
         self._adb_host = cfg.adb.host
         #: Transport serial: "" = unresolved (derived lazily from rows).
         self._serial = ""
+        self._guest_api_checked = False
         self._executor = _executor if _executor is not None else ProcessExecutor()
         logger.debug("bind memu ref=%s", sanitize(str(ref)))
 
@@ -770,7 +776,41 @@ class MemuController(_AdbMiddleLayer):
             raise InstanceNotFoundError(instance_ref=str(self._ref))
         index = int(record.details["index"])
         self._serial = _adb_serial(index)
+        self._apply_vendor_adb(self._serial)
         logger.debug("memu transport serial=%s", sanitize(self._serial))
+
+    def _apply_vendor_adb(self, serial: str) -> None:
+        """Resolve the MEmu-bundled adb client through the shared contract."""
+        adb = self._config.adb
+        explicit_port = None if adb.port == AdbConfig().port else adb.port
+        transport = resolve_vendor_adb(serial, path=adb.path, server_port=explicit_port)
+        if transport.path is not None:
+            self.adb_path = transport.path
+
+    async def _check_guest_api(self, timeout: float | None) -> None:
+        """Refuse guests below API 32 (Android 12L) with an actionable error."""
+        if self._guest_api_checked:
+            return
+        raw = await super()._run_adb(
+            ["shell", "getprop", "ro.build.version.sdk"],
+            binary=False,
+            operation="guest_api",
+            timeout=timeout,
+            server_verb=False,
+        )
+        text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
+        token = text.strip()
+        if token.isdigit() and int(token) < _GUEST_API_MIN:
+            api = int(token)
+            raise FeatureNotSupportedError(
+                feature="memu_legacy_guest_api",
+                detail=(
+                    f"MEmu legacy requires an Android 12L+ (API >= {_GUEST_API_MIN}) guest; "
+                    f"this VM reports API {api}. Create or replace it with an Android 13 "
+                    "(API 33) VM, or use the ADB/BlueStacks backend."
+                ),
+            )
+        self._guest_api_checked = True
 
     async def _run_adb(  # type: ignore[override]
         self,
@@ -790,6 +830,8 @@ class MemuController(_AdbMiddleLayer):
         """
         if not server_verb and not self._serial:
             await self._ensure_transport(timeout)
+        if not server_verb:
+            await self._check_guest_api(timeout)
         return await super()._run_adb(
             tail,
             binary=binary,
@@ -1101,6 +1143,7 @@ class MemuController(_AdbMiddleLayer):
                 raise InstanceNotFoundError(instance_ref=str(self._ref))
             serial = _adb_serial(int(record.details["index"]))
             self._serial = serial
+            self._apply_vendor_adb(serial)
             await self._run_adb(
                 ["connect", serial],
                 binary=False,

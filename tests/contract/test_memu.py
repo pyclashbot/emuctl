@@ -26,6 +26,7 @@ import pytest
 
 from emuctl._identification import BackendId, InstanceRef
 from emuctl._proc import ProcessExecutor, ProcessResult
+from emuctl._vendor_adb import AdbTransport
 from emuctl.config.model import (
     AdbConfig,
     CreateSpec,
@@ -364,6 +365,16 @@ async def test_is_app_installed_via_inherited_mechanics(memu_module: Any) -> Non
         "-s",
         "127.0.0.1:21513",  # index 1: 21503 + 10*1
         "shell",
+        "getprop",
+        "ro.build.version.sdk",
+    ]
+    assert calls[2] == [
+        "adb",
+        "-P",
+        "5037",
+        "-s",
+        "127.0.0.1:21513",
+        "shell",
         "pm",
         "list",
         "packages",
@@ -385,11 +396,100 @@ async def test_screenshot_sniffs_png_and_scopes(memu_module: Any) -> None:
             "5037",
             "-s",
             "127.0.0.1:21513",
+            "shell",
+            "getprop",
+            "ro.build.version.sdk",
+        ],
+        [
+            "adb",
+            "-P",
+            "5037",
+            "-s",
+            "127.0.0.1:21513",
             "exec-out",
             "screencap",
             "-p",
         ],
     ]
+
+
+@_sync
+async def test_guest_below_api_32_is_refused_with_actionable_message(memu_module: Any) -> None:
+    calls: list[list[str]] = []
+
+    def respond(argv: list[str]) -> _FakeHandle:
+        if "listvms" in argv:
+            return _FakeHandle(stdout=ROWS_RUNNING)
+        if "getprop" in argv:
+            return _FakeHandle(stdout=b"31\n")
+        if "screencap" in argv:
+            return _FakeHandle(stdout=_png())
+        return _FakeHandle()
+
+    ctl = _make(memu_module, calls, respond)
+    with pytest.raises(FeatureNotSupportedError) as excinfo:
+        await ctl.screenshot()
+    assert excinfo.value.feature == "memu_legacy_guest_api"
+    assert "API >= 32" in (excinfo.value.detail or "")
+    assert "Android 13" in (excinfo.value.detail or "")
+    assert not any("screencap" in argv for argv in calls)
+
+
+@_sync
+async def test_guest_api_32_or_newer_is_allowed(memu_module: Any) -> None:
+    calls: list[list[str]] = []
+    frame = _png() + b"IDAT"
+
+    def respond(argv: list[str]) -> _FakeHandle:
+        if "listvms" in argv:
+            return _FakeHandle(stdout=ROWS_RUNNING)
+        if "getprop" in argv:
+            return _FakeHandle(stdout=b"33\n")
+        if "screencap" in argv:
+            return _FakeHandle(stdout=frame)
+        return _FakeHandle()
+
+    ctl = _make(memu_module, calls, respond)
+    assert await ctl.screenshot() == frame
+
+
+@_sync
+async def test_memu_uses_vendor_adb_resolution_for_derived_serial(
+    memu_module: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[list[str]] = []
+    seen: list[tuple[str, str | None, int | None]] = []
+
+    def fake_resolve(serial: str, *, path: str | None = None, server_port: int | None = None):
+        seen.append((serial, path, server_port))
+        return AdbTransport(r"C:\Microvirt\MEmu\adb.exe", server_port)
+
+    monkeypatch.setattr(memu_module, "resolve_vendor_adb", fake_resolve)
+    ctl = _make(memu_module, calls, _transport_responder(stdout=_png()))
+    await ctl.screenshot()
+    assert seen == [("127.0.0.1:21513", None, None)]
+    assert ctl.adb_path == r"C:\Microvirt\MEmu\adb.exe"
+    assert calls[-1][0] == r"C:\Microvirt\MEmu\adb.exe"
+
+
+@_sync
+async def test_memu_explicit_nondefault_adb_port_disables_vendor_lookup(
+    memu_module: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[list[str]] = []
+    seen: list[int | None] = []
+
+    def fake_resolve(serial: str, *, path: str | None = None, server_port: int | None = None):
+        seen.append(server_port)
+        return AdbTransport(None, server_port)
+
+    monkeypatch.setattr(memu_module, "resolve_vendor_adb", fake_resolve)
+    cfg = _config()
+    cfg = EmuctlConfig(adb=AdbConfig(port=5042), memu=cfg.memu)
+    ctl = _make(memu_module, calls, _transport_responder(stdout=_png()), config=cfg)
+    await ctl.screenshot()
+    assert seen == [5042]
+    assert ctl.adb_server_port == 5042
 
 
 @_sync
@@ -869,6 +969,16 @@ async def test_is_reachable_ok_via_rows_then_echo(memu_module: Any) -> None:
     assert (probe.ok, probe.reason) == (True, "ok")
     assert calls == [
         [MEMUC, "listvms"],
+        [
+            "adb",
+            "-P",
+            "5037",
+            "-s",
+            "127.0.0.1:21513",
+            "shell",
+            "getprop",
+            "ro.build.version.sdk",
+        ],
         [
             "adb",
             "-P",
